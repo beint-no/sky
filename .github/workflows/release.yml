@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check that the tag matches the source
+        run: grep -q "Version  *= \"${GITHUB_REF_NAME#v}\"" internal/cli/cli.go
+      - name: Run unit tests
+        run: go test -short -count=1 ./...
+      - name: Build release binaries
+        run: |
+          mkdir -p dist
+          flags="-s -w -X github.com/beint-no/sky/internal/cli.released=true"
+          for target in darwin/arm64 linux/amd64 linux/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -trimpath -ldflags "$flags" -o "dist/sky-${target%/*}-${target#*/}" ./cmd/sky
+          done
+          cd dist && sha256sum sky-* > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
