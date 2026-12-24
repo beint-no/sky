@@ -23,7 +23,7 @@ import (
 
 // Version is updated for releases and checked by the release workflow.
 var (
-	Version  = "1.1.1"
+	Version  = "1.2.0"
 	released = ""
 )
 
@@ -90,7 +90,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   sky deploy [dir] [--dry-run] [--json] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
-  sky bundle [dir] [--out file] [--json] [--minify] [--sourcemap]
+  sky bundle [dir | entrypoint] [--out file] [--json] [--minify] [--sourcemap]
   sky inspect [dir] [--json]
   sky secret list [dir] [--name worker] [--json]
   sky secret put <KEY> [dir] [--name worker] [--value val]
@@ -200,6 +200,9 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "  bundle:  %s (%.2f KiB / gzip %.2f KiB) [%dms]\n",
 			res.MainModule, float64(res.BundleBytes)/1024, float64(res.GzipBytes)/1024, res.Timing.BundleMs)
 	}
+	for _, db := range res.Migrations {
+		fmt.Fprintf(stdout, "  d1:      %s: %s\n", db.Binding, strings.Join(db.Names, ", "))
+	}
 	if res.AssetsUpload != nil {
 		fmt.Fprintf(stdout, "  assets:  %d uploaded, %d reused (%d total) [%dms]\n",
 			res.AssetsUpload.UploadedFiles, res.AssetsUpload.ReusedFiles, res.AssetsUpload.TotalFiles, res.Timing.AssetsMs)
@@ -216,6 +219,20 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "  warning: %s\n", warn)
 	}
 	return nil
+}
+
+// bundleConfig loads the Worker configuration in path, or treats path as the
+// entrypoint itself when it is a file.
+func bundleConfig(path string) (*config.WorkerConfig, error) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return config.Load(path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	return &config.WorkerConfig{Dir: filepath.Dir(abs), Main: filepath.Base(abs)}, nil
 }
 
 func cmdBundle(args []string, stdout io.Writer) error {
@@ -235,7 +252,7 @@ func cmdBundle(args []string, stdout io.Writer) error {
 	}
 
 	start := time.Now()
-	cfg, err := config.Load(dir)
+	cfg, err := bundleConfig(dir)
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ Deploys Cloudflare Workers from one static Go binary, without Node, Wrangler or 
 - Bundles ES modules and TypeScript with embedded esbuild. Text, HTML and SQL imports are inlined; `.wasm` and `.bin` upload as separate modules.
 - Uploads static assets by content hash, so only changed files are sent. Supports `_headers`, `_redirects` and `.assetsignore`.
 - Uploads code, bindings, Durable Object classes and assets as one version. Existing secrets are kept, and a deploy fails if a secret in `secrets.required` is missing.
+- Applies pending D1 migrations before the new code goes live when a database sets `migrations_dir`. It keeps the same record as Wrangler, and a migration that fails is rolled back and stops the deploy.
 - Makes `domains` the Worker's complete set of Custom Domains and `triggers.crons` its complete set of schedules (an empty list clears them). Zone routes are only added.
 
 ## Install
@@ -21,7 +22,7 @@ Set `CLOUDFLARE_API_TOKEN`, and `CLOUDFLARE_ACCOUNT_ID` if the token can reach m
 
 ```sh
 sky deploy [dir] [--dry-run] [--json] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
-sky bundle [dir] [--out file] [--json] [--minify] [--sourcemap]
+sky bundle [dir | entrypoint] [--out file] [--json] [--minify] [--sourcemap]
 sky inspect [dir] [--json]
 sky secret list|put|delete [KEY] [dir] [--name worker]
 sky turnstile get <sitekey> [--json]
