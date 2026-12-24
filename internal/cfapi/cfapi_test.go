@@ -3,7 +3,7 @@ package cfapi_test
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -23,7 +23,7 @@ import (
 
 func cfOK(w http.ResponseWriter, result any) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	_ = json.MarshalWrite(w, map[string]any{
 		"success": true,
 		"errors":  []any{},
 		"result":  result,
@@ -83,7 +83,7 @@ func TestUploadAssetsBulkAndDedup(t *testing.T) {
 			var req struct {
 				Manifest map[string]assets.ManifestEntry `json:"manifest"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := json.UnmarshalRead(r.Body, &req); err != nil {
 				t.Errorf("decode manifest: %v", err)
 			}
 			if len(req.Manifest) != 2 {
@@ -329,9 +329,11 @@ func TestSubdomainDomainsRoutesCronsSecretsAndTurnstile(t *testing.T) {
 
 		case r.Method == http.MethodPut && r.URL.Path == "/accounts/acct-1/workers/scripts/w/domains/records":
 			var body struct {
-				Origins []struct{ Hostname string }
+				Origins []struct {
+					Hostname string `json:"hostname"`
+				} `json:"origins"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.UnmarshalRead(r.Body, &body)
 			for _, o := range body.Origins {
 				putDomains = append(putDomains, o.Hostname)
 			}
@@ -342,7 +344,7 @@ func TestSubdomainDomainsRoutesCronsSecretsAndTurnstile(t *testing.T) {
 
 		case r.Method == http.MethodPost && r.URL.Path == "/zones/zone-eteo/workers/routes":
 			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.UnmarshalRead(r.Body, &body)
 			createdRoutes = append(createdRoutes, body["pattern"])
 			cfOK(w, map[string]string{"id": "r2", "pattern": body["pattern"], "script": body["script"]})
 
@@ -369,7 +371,7 @@ func TestSubdomainDomainsRoutesCronsSecretsAndTurnstile(t *testing.T) {
 			})
 
 		case r.Method == http.MethodPut && r.URL.Path == "/accounts/acct-1/challenges/widgets/0xSITE":
-			_ = json.NewDecoder(r.Body).Decode(&updatedTurnstile)
+			_ = json.UnmarshalRead(r.Body, &updatedTurnstile)
 			cfOK(w, map[string]any{
 				"sitekey": "0xSITE",
 				"secret":  "0xSECRET",
@@ -436,5 +438,32 @@ func TestSubdomainDomainsRoutesCronsSecretsAndTurnstile(t *testing.T) {
 	}
 	if !changed || widget.Mode != "invisible" || !widget.DomainAuthorized("fiai.no") || widget.Secret != "0xSECRET" {
 		t.Fatalf("unexpected turnstile result: changed=%v widget=%+v", changed, widget)
+	}
+}
+
+func TestUnreadableSuccessIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html>login</html>"))
+	}))
+	defer srv.Close()
+	client := &cfapi.Client{BaseURL: srv.URL, APIToken: "t", AccountID: "acct"}
+	if err := client.SyncCrons(t.Context(), "demo", nil); err == nil {
+		t.Fatal("a response that is not Cloudflare's envelope must not count as success")
+	}
+}
+
+func TestRateLimitedCallIsRetried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls++; calls == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"result":null}`))
+	}))
+	defer srv.Close()
+	client := &cfapi.Client{BaseURL: srv.URL, APIToken: "t", AccountID: "acct"}
+	if err := client.SyncCrons(t.Context(), "demo", nil); err != nil || calls != 2 {
+		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }

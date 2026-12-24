@@ -11,11 +11,14 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"lukechampine.com/blake3"
+
+	"github.com/beint-no/sky/internal/parallel"
 )
 
 const (
@@ -60,11 +63,9 @@ type Bundle struct {
 // Verified directly against Wrangler's src/asset-hash.ts.
 func Hash(content []byte, filename string) string {
 	h := blake3.New(32, nil)
-	b64 := base64.StdEncoding.EncodeToString(content)
-	ext := strings.TrimPrefix(nodeExtname(filename), ".")
-	_, _ = h.Write([]byte(b64))
-	_, _ = h.Write([]byte(ext))
-	return hex.EncodeToString(h.Sum(nil))[:32]
+	encoded := base64.StdEncoding.AppendEncode(nil, content)
+	_, _ = h.Write(append(encoded, strings.TrimPrefix(nodeExtname(filename), ".")...))
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // nodeExtname matches Node.js path.extname() behavior identically, including
@@ -160,37 +161,38 @@ func Scan(dir string) (*Bundle, error) {
 			return fmt.Errorf("asset %q is %d bytes, exceeding Cloudflare's 25 MiB per-asset limit", relSlash, fi.Size())
 		}
 
-		content, err := os.ReadFile(fullPath)
-		if err != nil {
-			return fmt.Errorf("read asset %q: %w", relSlash, err)
-		}
-
-		hash := Hash(content, relSlash)
-		webPath := "/" + relSlash
-		f := File{
-			Path:        webPath,
+		bundle.Files = append(bundle.Files, File{
+			Path:        "/" + relSlash,
 			AbsPath:     fullPath,
-			Hash:        hash,
-			Size:        int64(len(content)),
 			ContentType: ContentType(fullPath),
-		}
-		bundle.Files = append(bundle.Files, f)
-		bundle.Manifest[webPath] = ManifestEntry{
-			Hash: hash,
-			Size: f.Size,
-		}
-		if _, exists := bundle.ByHash[hash]; !exists {
-			bundle.ByHash[hash] = f
-		}
+		})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	if err := parallel.Each(runtime.GOMAXPROCS(0), len(bundle.Files), func(i int) error {
+		f := &bundle.Files[i]
+		content, err := os.ReadFile(f.AbsPath)
+		if err != nil {
+			return fmt.Errorf("read asset %q: %w", f.Path, err)
+		}
+		f.Hash, f.Size = Hash(content, f.Path), int64(len(content))
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
 	slices.SortFunc(bundle.Files, func(a, b File) int {
 		return strings.Compare(a.Path, b.Path)
 	})
+	for _, f := range bundle.Files {
+		bundle.Manifest[f.Path] = ManifestEntry{Hash: f.Hash, Size: f.Size}
+		if _, exists := bundle.ByHash[f.Hash]; !exists {
+			bundle.ByHash[f.Hash] = f
+		}
+	}
 	return bundle, nil
 }
 

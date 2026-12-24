@@ -2,7 +2,7 @@ package cfapi_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,8 +41,10 @@ func TestApplyD1Migrations(t *testing.T) {
 	recorded := []string{"1_done.sql"}
 	var ran []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct{ SQL string }
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		var body struct {
+			SQL string `json:"sql"`
+		}
+		_ = json.UnmarshalRead(r.Body, &body)
 		fail := func() {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":7500,"message":"SQLITE_ERROR"}]}`))
@@ -64,7 +66,7 @@ func TestApplyD1Migrations(t *testing.T) {
 		case !strings.HasPrefix(body.SQL, "CREATE TABLE IF NOT EXISTS"):
 			ran = append(ran, body.SQL)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": []any{map[string]any{"results": rows}}})
+		_ = json.MarshalWrite(w, map[string]any{"success": true, "result": []any{map[string]any{"results": rows}}})
 	}))
 	defer srv.Close()
 	client := &cfapi.Client{BaseURL: srv.URL, AccountID: "a1", APIToken: "t"}

@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,7 +25,7 @@ import (
 
 // Version is updated for releases and checked by the release workflow.
 var (
-	Version  = "1.3.0"
+	Version  = "1.4.0"
 	released = ""
 )
 
@@ -48,7 +50,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = cmdBundle(ctx, rest, stdout)
 	case "inspect":
 		err = cmdInspect(rest, stdout)
-	case "secret", "secrets":
+	case "secret":
 		err = cmdSecret(ctx, rest, stdin, stdout)
 	case "turnstile":
 		err = cmdTurnstile(ctx, rest, stdout)
@@ -93,7 +95,7 @@ Usage:
   sky bundle [dir | entrypoint] [--out file] [--json] [--minify] [--sourcemap]
   sky inspect [dir] [--json]
   sky secret list [dir] [--name worker] [--json]
-  sky secret put <KEY> [dir] [--name worker] [--value val]
+  sky secret put <KEY> [dir] [--name worker]
   sky secret delete <KEY> [dir] [--name worker]
   sky turnstile get <sitekey> [--json]
   sky turnstile ensure-domain <sitekey> <domain> [--invisible=true] [--json]
@@ -101,10 +103,10 @@ Usage:
   sky doctor [--json]
   sky version
 
-Configs (first match): sky.toml, wrangler.jsonc, wrangler.json, wrangler.toml
+Reads sky.toml, or wrangler.jsonc if there is none.
 
 Environment:
-  CLOUDFLARE_API_TOKEN    Cloudflare API token (recommended)
+  CLOUDFLARE_API_TOKEN    Cloudflare API token
   CLOUDFLARE_ACCOUNT_ID   Cloudflare account ID (auto-discovered if single account)
 `, fullVersion())
 }
@@ -147,9 +149,11 @@ func parseFlagsReordered(fs *flag.FlagSet, args []string) error {
 }
 
 func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	if err := json.MarshalWrite(w, v, json.Deterministic(true), jsontext.WithIndent("  ")); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\n")
+	return err
 }
 
 func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
@@ -168,10 +172,7 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parseFlagsReordered(fs, args); err != nil {
 		return err
 	}
-	dir := "."
-	if fs.NArg() > 0 {
-		dir = fs.Arg(0)
-	}
+	dir := cmp.Or(fs.Arg(0), ".")
 
 	res, err := deploy.Run(ctx, deploy.Options{
 		Dir:         dir,
@@ -250,10 +251,7 @@ func cmdBundle(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := parseFlagsReordered(fs, args); err != nil {
 		return err
 	}
-	dir := "."
-	if fs.NArg() > 0 {
-		dir = fs.Arg(0)
-	}
+	dir := cmp.Or(fs.Arg(0), ".")
 
 	start := time.Now()
 	cfg, err := bundleConfig(dir)
@@ -300,7 +298,7 @@ func cmdBundle(ctx context.Context, args []string, stdout io.Writer) error {
 			})
 		}
 		return writeJSON(stdout, map[string]any{
-			"worker_name": resMainWorkerName(cfg),
+			"worker_name": cfg.Name,
 			"assets_only": res.AssetsOnly,
 			"main_module": res.MainModule,
 			"total_bytes": res.TotalBytes,
@@ -324,8 +322,6 @@ func cmdBundle(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-func resMainWorkerName(cfg *config.WorkerConfig) string { return cfg.Name }
-
 func cmdInspect(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(stdout)
@@ -334,10 +330,7 @@ func cmdInspect(args []string, stdout io.Writer) error {
 	if err := parseFlagsReordered(fs, args); err != nil {
 		return err
 	}
-	dir := "."
-	if fs.NArg() > 0 {
-		dir = fs.Arg(0)
-	}
+	dir := cmp.Or(fs.Arg(0), ".")
 
 	cfg, err := config.Load(dir)
 	if err != nil {
@@ -398,7 +391,6 @@ func cmdSecret(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 	fs.SetOutput(stdout)
 	workerName := fs.String("name", "", "Worker script name (defaults to config in dir)")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	value := fs.String("value", "", "secret value (for put; reads stdin if omitted)")
 
 	if err := parseFlagsReordered(fs, rest); err != nil {
 		return err
@@ -407,9 +399,6 @@ func cmdSecret(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 	resolveWorker := func(dirArg string) (string, string, error) {
 		if *workerName != "" {
 			return *workerName, "", nil
-		}
-		if dirArg == "" {
-			dirArg = "."
 		}
 		cfg, err := config.Load(dirArg)
 		if err != nil {
@@ -420,10 +409,7 @@ func cmdSecret(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 
 	switch action {
 	case "list":
-		dir := "."
-		if fs.NArg() > 0 {
-			dir = fs.Arg(0)
-		}
+		dir := cmp.Or(fs.Arg(0), ".")
 		name, acct, err := resolveWorker(dir)
 		if err != nil {
 			return err
@@ -450,27 +436,21 @@ func cmdSecret(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 
 	case "put":
 		if fs.NArg() < 1 {
-			return errors.New("usage: sky secret put <KEY> [dir] [--value val]")
+			return errors.New("usage: sky secret put <KEY> [dir]")
 		}
 		key := fs.Arg(0)
-		dir := "."
-		if fs.NArg() > 1 {
-			dir = fs.Arg(1)
-		}
+		dir := cmp.Or(fs.Arg(1), ".")
 		name, acct, err := resolveWorker(dir)
 		if err != nil {
 			return err
 		}
-		secretVal := *value
-		if secretVal == "" {
-			raw, err := io.ReadAll(stdin)
-			if err != nil {
-				return fmt.Errorf("read secret value from stdin: %w", err)
-			}
-			secretVal = strings.TrimRight(string(raw), "\r\n")
+		raw, err := io.ReadAll(stdin)
+		if err != nil {
+			return fmt.Errorf("read secret value from stdin: %w", err)
 		}
+		secretVal := strings.TrimRight(string(raw), "\r\n")
 		if secretVal == "" {
-			return fmt.Errorf("empty value for secret %q (pass --value or pipe on stdin)", key)
+			return fmt.Errorf("empty value for secret %q (pipe it on stdin)", key)
 		}
 		client, err := cfapi.NewFromEnv(acct)
 		if err != nil {
@@ -485,15 +465,12 @@ func cmdSecret(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 		fmt.Fprintf(stdout, "Updated secret %s on %s\n", key, name)
 		return nil
 
-	case "delete", "rm":
+	case "delete":
 		if fs.NArg() < 1 {
 			return errors.New("usage: sky secret delete <KEY> [dir]")
 		}
 		key := fs.Arg(0)
-		dir := "."
-		if fs.NArg() > 1 {
-			dir = fs.Arg(1)
-		}
+		dir := cmp.Or(fs.Arg(1), ".")
 		name, acct, err := resolveWorker(dir)
 		if err != nil {
 			return err
@@ -626,16 +603,12 @@ func cmdDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 		report["auth"] = "missing"
 		issues = append(issues, err.Error())
 	} else {
-		if client.APIToken != "" {
-			report["auth"] = "api_token"
-			if verify, err := client.VerifyToken(ctx); err != nil {
-				report["token_status"] = "invalid"
-				issues = append(issues, fmt.Sprintf("token verification failed: %v", err))
-			} else {
-				report["token_status"] = verify.Status
-			}
+		report["auth"] = "api_token"
+		if verify, err := client.VerifyToken(ctx); err != nil {
+			report["token_status"] = "invalid"
+			issues = append(issues, fmt.Sprintf("token verification failed: %v", err))
 		} else {
-			report["auth"] = "api_key"
+			report["token_status"] = verify.Status
 		}
 
 		if acctID, err := client.ResolveAccountID(ctx); err != nil {

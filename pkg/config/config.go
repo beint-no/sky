@@ -1,8 +1,8 @@
 package config
 
 import (
-	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -16,9 +16,8 @@ import (
 type Format string
 
 const (
-	FormatSkyTOML      Format = "sky.toml"
-	FormatWranglerJSON Format = "wrangler.jsonc"
-	FormatWranglerTOML Format = "wrangler.toml"
+	FormatSky      Format = "sky.toml"
+	FormatWrangler Format = "wrangler.jsonc"
 )
 
 // WorkerConfig is the normalized, format-independent Cloudflare Worker configuration.
@@ -34,15 +33,15 @@ type WorkerConfig struct {
 	Main               string   `json:"main,omitempty"`
 	CompatibilityDate  string   `json:"compatibility_date,omitempty"`
 	CompatibilityFlags []string `json:"compatibility_flags,omitempty"`
-	WorkersDev         *bool    `json:"workers_dev,omitempty"`
-	PreviewURLs        *bool    `json:"preview_urls,omitempty"`
-	KeepVars           *bool    `json:"keep_vars,omitempty"`
-	NoBundle           *bool    `json:"no_bundle,omitempty"`
+	WorkersDev         *bool    `json:"workers_dev,omitzero"`
+	PreviewURLs        *bool    `json:"preview_urls,omitzero"`
+	KeepVars           *bool    `json:"keep_vars,omitzero"`
+	NoBundle           *bool    `json:"no_bundle,omitzero"`
 	BuildCommand       string   `json:"build_command,omitempty"` // Runs in Dir before bundling.
-	Minify             *bool    `json:"minify,omitempty"`
+	Minify             *bool    `json:"minify,omitzero"`
 
 	// Static assets configuration.
-	Assets *AssetsConfig `json:"assets,omitempty"`
+	Assets *AssetsConfig `json:"assets,omitzero"`
 
 	// Routing & triggers.
 	Domains []string      `json:"domains,omitempty"`
@@ -50,26 +49,26 @@ type WorkerConfig struct {
 	Crons   []string      `json:"crons,omitempty"`
 
 	// Bindings.
-	Vars           map[string]string      `json:"vars,omitempty"`
-	JSONVars       map[string]any         `json:"json_vars,omitempty"`
-	Secrets        []string               `json:"secrets,omitempty"`
-	D1Databases    []D1Binding            `json:"d1_databases,omitempty"`
-	R2Buckets      []R2Binding            `json:"r2_buckets,omitempty"`
-	KVNamespaces   []KVBinding            `json:"kv_namespaces,omitempty"`
-	DurableObjects []DurableObjectBinding `json:"durable_objects,omitempty"`
-	SendEmail      []SendEmailBinding     `json:"send_email,omitempty"`
-	RateLimits     []RateLimitBinding     `json:"ratelimits,omitempty"`
-	Services       []ServiceBinding       `json:"services,omitempty"`
-	Images         *ImagesBinding         `json:"images,omitempty"`
+	Vars           map[string]string         `json:"vars,omitempty"`
+	JSONVars       map[string]jsontext.Value `json:"json_vars,omitempty"`
+	Secrets        []string                  `json:"secrets,omitempty"`
+	D1Databases    []D1Binding               `json:"d1_databases,omitempty"`
+	R2Buckets      []R2Binding               `json:"r2_buckets,omitempty"`
+	KVNamespaces   []KVBinding               `json:"kv_namespaces,omitempty"`
+	DurableObjects []DurableObjectBinding    `json:"durable_objects,omitempty"`
+	SendEmail      []SendEmailBinding        `json:"send_email,omitempty"`
+	RateLimits     []RateLimitBinding        `json:"ratelimits,omitempty"`
+	Services       []ServiceBinding          `json:"services,omitempty"`
+	Images         *ImagesBinding            `json:"images,omitzero"`
 
 	// Durable Object lifecycle.
 	Migrations []MigrationConfig       `json:"migrations,omitempty"`
 	Exports    map[string]ExportConfig `json:"exports,omitempty"`
 
 	// Observability, placement and limits.
-	Observability *ObservabilityConfig `json:"observability,omitempty"`
-	Placement     *PlacementConfig     `json:"placement,omitempty"`
-	Limits        *LimitsConfig        `json:"limits,omitempty"`
+	Observability *ObservabilityConfig `json:"observability,omitzero"`
+	Placement     *PlacementConfig     `json:"placement,omitzero"`
+	Limits        *LimitsConfig        `json:"limits,omitzero"`
 }
 
 // AssetsConfig describes Workers Static Assets settings.
@@ -79,7 +78,7 @@ type AssetsConfig struct {
 	HTMLHandling     string          `json:"html_handling,omitempty"`
 	NotFoundHandling string          `json:"not_found_handling,omitempty"`
 	BasePath         string          `json:"base_path,omitempty"`
-	RunWorkerFirst   *RunWorkerFirst `json:"run_worker_first,omitempty"`
+	RunWorkerFirst   *RunWorkerFirst `json:"run_worker_first,omitzero"`
 }
 
 // RunWorkerFirst represents Wrangler's `run_worker_first` setting, which may be
@@ -126,44 +125,23 @@ func (r *RunWorkerFirst) Matches(pathname string) bool {
 	return matched
 }
 
-// MarshalJSON encodes RunWorkerFirst as a JSON boolean or array of strings.
-func (r *RunWorkerFirst) MarshalJSON() ([]byte, error) {
-	if r == nil {
-		return []byte("null"), nil
-	}
+// MarshalJSONTo encodes a boolean or a list of patterns.
+func (r *RunWorkerFirst) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if r.All != nil {
-		return json.Marshal(*r.All)
+		return json.MarshalEncode(enc, *r.All)
 	}
-	if r.Patterns != nil {
-		return json.Marshal(r.Patterns)
-	}
-	return []byte("null"), nil
+	return json.MarshalEncode(enc, r.Patterns)
 }
 
-// UnmarshalJSON decodes a JSON boolean or array of strings into RunWorkerFirst.
-func (r *RunWorkerFirst) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		r.All = nil
-		r.Patterns = nil
-		return nil
+// UnmarshalJSONFrom decodes a boolean or a list of patterns.
+func (r *RunWorkerFirst) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	switch dec.PeekKind() {
+	case '[':
+		return json.UnmarshalDecode(dec, &r.Patterns)
+	case 't', 'f':
+		return json.UnmarshalDecode(dec, &r.All)
 	}
-	if trimmed[0] == '[' {
-		var patterns []string
-		if err := json.Unmarshal(trimmed, &patterns); err != nil {
-			return fmt.Errorf("run_worker_first must be a boolean or list of strings: %w", err)
-		}
-		r.All = nil
-		r.Patterns = patterns
-		return nil
-	}
-	var b bool
-	if err := json.Unmarshal(trimmed, &b); err != nil {
-		return fmt.Errorf("run_worker_first must be a boolean or list of strings: %w", err)
-	}
-	r.All = &b
-	r.Patterns = nil
-	return nil
+	return errors.New("run_worker_first must be true, false or a list of patterns")
 }
 
 // RouteConfig represents a Cloudflare Zone Route attached to a Worker.
@@ -272,23 +250,23 @@ type ExportConfig struct {
 
 // ObservabilityLogs configures Workers Logs.
 type ObservabilityLogs struct {
-	Enabled          *bool    `json:"enabled,omitempty"`
-	HeadSamplingRate *float64 `json:"head_sampling_rate,omitempty"`
-	InvocationLogs   *bool    `json:"invocation_logs,omitempty"`
+	Enabled          *bool    `json:"enabled,omitzero"`
+	HeadSamplingRate *float64 `json:"head_sampling_rate,omitzero"`
+	InvocationLogs   *bool    `json:"invocation_logs,omitzero"`
 }
 
 // ObservabilityTraces configures Workers Traces.
 type ObservabilityTraces struct {
-	Enabled          *bool    `json:"enabled,omitempty"`
-	HeadSamplingRate *float64 `json:"head_sampling_rate,omitempty"`
+	Enabled          *bool    `json:"enabled,omitzero"`
+	HeadSamplingRate *float64 `json:"head_sampling_rate,omitzero"`
 }
 
 // ObservabilityConfig configures Workers Observability.
 type ObservabilityConfig struct {
-	Enabled          *bool                `json:"enabled,omitempty"`
-	HeadSamplingRate *float64             `json:"head_sampling_rate,omitempty"`
-	Logs             *ObservabilityLogs   `json:"logs,omitempty"`
-	Traces           *ObservabilityTraces `json:"traces,omitempty"`
+	Enabled          *bool                `json:"enabled,omitzero"`
+	HeadSamplingRate *float64             `json:"head_sampling_rate,omitzero"`
+	Logs             *ObservabilityLogs   `json:"logs,omitzero"`
+	Traces           *ObservabilityTraces `json:"traces,omitzero"`
 }
 
 // PlacementConfig configures Smart Placement.
@@ -299,7 +277,7 @@ type PlacementConfig struct {
 
 // LimitsConfig configures runtime CPU limits.
 type LimitsConfig struct {
-	CPUMs int `json:"cpu_ms,omitempty"`
+	CPUMs int `json:"cpu_ms,omitzero"`
 }
 
 // AllRoutePatterns returns all custom domains and zone route patterns combined,
@@ -347,84 +325,43 @@ func (c *WorkerConfig) MainAbs() string {
 	return filepath.Join(c.Dir, c.Main)
 }
 
-var detectOrder = []struct {
-	filename string
-	format   Format
-}{
-	{"sky.toml", FormatSkyTOML},
-	{"wrangler.jsonc", FormatWranglerJSON},
-	{"wrangler.json", FormatWranglerJSON},
-	{"wrangler.toml", FormatWranglerTOML},
-}
-
-// Detect finds the primary Worker configuration file in dir.
-func Detect(dir string) (configPath string, format Format, err error) {
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", "", err
-	}
-	for _, cand := range detectOrder {
-		p := filepath.Join(absDir, cand.filename)
-		if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
-			return p, cand.format, nil
-		}
-	}
-	return "", "", fmt.Errorf("no Worker configuration found in %s (expected sky.toml, wrangler.jsonc, wrangler.json, or wrangler.toml)", absDir)
-}
-
-// Load reads the Worker configuration from a directory or config file path. A
+// Load reads the Worker configuration from a directory or a config file. A
 // setting sky does not deploy is an error, so it is never dropped silently.
 func Load(path string) (*WorkerConfig, error) {
-	if path == "" {
-		path = "."
-	}
-	absPath, err := filepath.Abs(path)
+	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(absPath)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-
-	var configPath string
-	var format Format
 	if info.IsDir() {
-		configPath, format, err = Detect(absPath)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		configPath = absPath
-		switch strings.ToLower(filepath.Ext(absPath)) {
-		case ".toml":
-			format = FormatSkyTOML
-			if filepath.Base(absPath) == "wrangler.toml" {
-				format = FormatWranglerTOML
+		dir := path
+		path = filepath.Join(dir, string(FormatSky))
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			path = filepath.Join(dir, string(FormatWrangler))
+			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("no %s or %s in %s", FormatSky, FormatWrangler, dir)
 			}
-		case ".json", ".jsonc":
-			format = FormatWranglerJSON
-		default:
-			return nil, fmt.Errorf("unsupported config file %s", absPath)
 		}
 	}
-
-	data, err := os.ReadFile(configPath)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var cfg *WorkerConfig
-	if format == FormatWranglerJSON {
-		cfg, err = ParseJSONC(data)
-	} else {
-		cfg, err = ParseTOML(data)
+
+	format, parseFile := FormatWrangler, parseJSONC
+	if filepath.Ext(path) == ".toml" {
+		format, parseFile = FormatSky, parseTOML
 	}
+	cfg, err := parseFile(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(configPath), err)
+		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
 
-	cfg.Dir = filepath.Dir(configPath)
-	cfg.ConfigFile = configPath
+	cfg.Dir = filepath.Dir(path)
+	cfg.ConfigFile = path
 	cfg.Format = format
 	normalizeConfig(cfg)
 	if err := validateConfig(cfg); err != nil {
@@ -447,21 +384,13 @@ func normalizeConfig(cfg *WorkerConfig) {
 	if len(cfg.Exports) == 0 {
 		cfg.Exports = nil
 	}
-	// Deduplicate domains while preserving order.
-	if len(cfg.Domains) > 1 {
-		seen := make(map[string]struct{}, len(cfg.Domains))
-		dedup := cfg.Domains[:0]
-		for _, d := range cfg.Domains {
-			if d == "" {
-				continue
-			}
-			if _, ok := seen[d]; !ok {
-				seen[d] = struct{}{}
-				dedup = append(dedup, d)
-			}
+	var domains []string
+	for _, d := range cfg.Domains {
+		if d != "" && !slices.Contains(domains, d) {
+			domains = append(domains, d)
 		}
-		cfg.Domains = dedup
 	}
+	cfg.Domains = domains
 }
 
 func validateConfig(cfg *WorkerConfig) error {

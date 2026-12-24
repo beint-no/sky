@@ -2,7 +2,7 @@ package deploy
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +12,7 @@ import (
 	"github.com/beint-no/sky/internal/assets"
 	"github.com/beint-no/sky/internal/bundler"
 	"github.com/beint-no/sky/internal/cfapi"
+	"github.com/beint-no/sky/internal/parallel"
 	"github.com/beint-no/sky/pkg/config"
 )
 
@@ -47,11 +48,11 @@ type Result struct {
 	DryRun       bool                     `json:"dry_run"`
 	AssetsOnly   bool                     `json:"assets_only"`
 	MainModule   string                   `json:"main_module,omitempty"`
-	BundleBytes  int                      `json:"bundle_bytes,omitempty"`
-	GzipBytes    int                      `json:"gzip_bytes,omitempty"`
+	BundleBytes  int                      `json:"bundle_bytes,omitzero"`
+	GzipBytes    int                      `json:"gzip_bytes,omitzero"`
 	BundleWarns  []string                 `json:"bundle_warnings,omitempty"`
-	AssetsTotal  int                      `json:"assets_total,omitempty"`
-	AssetsUpload *cfapi.AssetUploadResult `json:"assets_upload,omitempty"`
+	AssetsTotal  int                      `json:"assets_total,omitzero"`
+	AssetsUpload *cfapi.AssetUploadResult `json:"assets_upload,omitzero"`
 	WorkerETag   string                   `json:"worker_etag,omitempty"`
 	URLs         []string                 `json:"urls,omitempty"`
 	Crons        []string                 `json:"crons,omitempty"`
@@ -67,8 +68,9 @@ type DatabaseMigrations struct {
 	Names   []string `json:"names"`
 }
 
-// Run executes the end-to-end deployment pipeline:
-// config parse -> esbuild bundle -> static assets scan & upload -> D1 migrations -> worker upload -> subdomain/domains/routes/crons sync.
+// Run deploys the Worker in opts.Dir. Bundling and asset hashing run together,
+// then assets, D1 migrations and the Worker upload in order, since each needs the
+// one before it, and finally the settings that live outside the uploaded version.
 func Run(ctx context.Context, opts Options) (*Result, error) {
 	totalStart := time.Now()
 	res := &Result{DryRun: opts.DryRun}
@@ -102,32 +104,32 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	// 2. Bundle Worker script in-memory with embedded esbuild.
-	t0 = time.Now()
-	bundleRes, err := bundler.Bundle(cfg, bundler.Options{
-		Minify:    opts.Minify,
-		SourceMap: opts.SourceMap,
-	})
-	if err != nil {
+	// 2. Bundle the script and hash the static assets.
+	var bundleRes *bundler.Result
+	var assetBundle *assets.Bundle
+	if err := parallel.Do(func() (err error) {
+		start := time.Now()
+		bundleRes, err = bundler.Bundle(cfg, bundler.Options{Minify: opts.Minify, SourceMap: opts.SourceMap})
+		res.Timing.BundleMs = time.Since(start).Milliseconds()
+		return err
+	}, func() (err error) {
+		if !cfg.HasAssets() {
+			return nil
+		}
+		start := time.Now()
+		assetBundle, err = assets.Scan(cfg.AssetsDirAbs())
+		res.Timing.AssetsMs = time.Since(start).Milliseconds()
+		return err
+	}); err != nil {
 		return nil, err
 	}
-	res.Timing.BundleMs = time.Since(t0).Milliseconds()
 	res.AssetsOnly = bundleRes.AssetsOnly
 	res.MainModule = bundleRes.MainModule
 	res.BundleBytes = bundleRes.TotalBytes
 	res.GzipBytes = bundleRes.GzipBytes
 	res.BundleWarns = bundleRes.Warnings
-
-	// 3. Scan static assets if configured.
-	var assetBundle *assets.Bundle
-	if cfg.HasAssets() {
-		t0 = time.Now()
-		assetBundle, err = assets.Scan(cfg.AssetsDirAbs())
-		if err != nil {
-			return nil, err
-		}
+	if assetBundle != nil {
 		res.AssetsTotal = len(assetBundle.Files)
-		res.Timing.AssetsMs = time.Since(t0).Milliseconds()
 	}
 
 	migrations := make(map[string][]cfapi.D1Migration)
@@ -178,7 +180,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	// 4. Create Cloudflare API client.
+	// 3. Create Cloudflare API client.
 	client := opts.Client
 	if client == nil {
 		client, err = cfapi.NewFromEnv(cfg.AccountID)
@@ -187,20 +189,35 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	// 5. Upload static assets (content-hashed 3-step session).
-	var assetsJWT string
-	if assetBundle != nil {
-		t0 = time.Now()
-		uploadRes, err := client.UploadAssets(ctx, cfg.Name, assetBundle)
-		if err != nil {
-			return nil, err
+	// 4. Upload static assets by content hash, and look up the workers.dev name for the URL.
+	workersDev := len(cfg.Domains) == 0 && len(cfg.Routes) == 0
+	if cfg.WorkersDev != nil {
+		workersDev = *cfg.WorkersDev
+	}
+	var assetsJWT, subdomain string
+	if err := parallel.Do(func() error {
+		if assetBundle == nil {
+			return nil
 		}
-		assetsJWT = uploadRes.JWT
-		res.AssetsUpload = uploadRes
-		res.Timing.AssetsMs += time.Since(t0).Milliseconds()
+		start := time.Now()
+		uploaded, err := client.UploadAssets(ctx, cfg.Name, assetBundle)
+		if err != nil {
+			return err
+		}
+		assetsJWT, res.AssetsUpload = uploaded.JWT, uploaded
+		res.Timing.AssetsMs += time.Since(start).Milliseconds()
+		return nil
+	}, func() (err error) {
+		if opts.Preview == "" && !workersDev {
+			return nil
+		}
+		subdomain, err = client.GetAccountSubdomain(ctx)
+		return err
+	}); err != nil {
+		return nil, err
 	}
 
-	// 6. Bring D1 schemas up to date before the code that needs them goes live.
+	// 5. Bring D1 schemas up to date before the code that needs them goes live.
 	for _, db := range cfg.D1Databases {
 		if opts.Preview != "" {
 			break // A preview shares the live database, which must keep the live schema.
@@ -214,7 +231,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	// 7. Upload Worker script + metadata.
+	// 6. Upload Worker script + metadata.
 	t0 = time.Now()
 	workerRes, err := client.UploadWorker(ctx, cfapi.UploadWorkerRequest{
 		Config:    cfg,
@@ -232,55 +249,46 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	res.Timing.UploadMs = time.Since(t0).Milliseconds()
 
 	if opts.Preview != "" {
-		sub, err := client.GetAccountSubdomain(ctx)
-		if err != nil {
-			return nil, err
-		}
-		res.URLs = []string{fmt.Sprintf("https://%s-%s.%s.workers.dev", opts.Preview, cfg.Name, sub)}
+		res.URLs = []string{fmt.Sprintf("https://%s-%s.%s.workers.dev", opts.Preview, cfg.Name, subdomain)}
 		res.Timing.TotalMs = time.Since(totalStart).Milliseconds()
 		return res, nil
 	}
 
-	// 8. Post-deploy sync: subdomain, custom domains, zone routes, cron triggers.
+	// 7. Sync workers.dev, custom domains, zone routes and schedules.
 	t0 = time.Now()
-	wantWorkersDev := true
-	if cfg.WorkersDev != nil {
-		wantWorkersDev = *cfg.WorkersDev
-	} else if len(cfg.Domains) > 0 || len(cfg.Routes) > 0 {
-		wantWorkersDev = false
-	}
-	if _, err := client.SetSubdomain(ctx, cfg.Name, wantWorkersDev, cfg.PreviewURLs); err != nil {
-		return nil, err
-	}
-	if wantWorkersDev {
-		if sub, err := client.GetAccountSubdomain(ctx); err == nil && sub != "" {
-			res.URLs = append(res.URLs, fmt.Sprintf("https://%s.%s.workers.dev", cfg.Name, sub))
+	var routes []string
+	if err := parallel.Do(func() error {
+		_, err := client.SetSubdomain(ctx, cfg.Name, workersDev, cfg.PreviewURLs)
+		return err
+	}, func() error {
+		if len(cfg.Domains) == 0 || opts.SkipRoutes {
+			return nil
 		}
-	}
-
-	if len(cfg.Domains) > 0 && !opts.SkipRoutes {
-		if err := client.SyncCustomDomains(ctx, cfg.Name, cfg.Domains); err != nil {
-			return nil, err
+		return client.SyncCustomDomains(ctx, cfg.Name, cfg.Domains)
+	}, func() (err error) {
+		if len(cfg.Routes) == 0 || opts.SkipRoutes {
+			return nil
 		}
+		routes, err = client.SyncRoutes(ctx, cfg.Name, cfg.Routes)
+		return err
+	}, func() error {
+		if cfg.Crons == nil {
+			return nil
+		}
+		return client.SyncCrons(ctx, cfg.Name, cfg.Crons)
+	}); err != nil {
+		return nil, fmt.Errorf("the new version is live, but its settings are not complete: %w", err)
+	}
+	if workersDev {
+		res.URLs = append(res.URLs, fmt.Sprintf("https://%s.%s.workers.dev", cfg.Name, subdomain))
+	}
+	if !opts.SkipRoutes {
 		for _, d := range cfg.Domains {
 			res.URLs = append(res.URLs, "https://"+d)
 		}
 	}
-
-	if len(cfg.Routes) > 0 && !opts.SkipRoutes {
-		syncedRoutes, err := client.SyncRoutes(ctx, cfg.Name, cfg.Routes)
-		if err != nil {
-			return nil, err
-		}
-		res.URLs = append(res.URLs, syncedRoutes...)
-	}
-
-	if cfg.Crons != nil {
-		if err := client.SyncCrons(ctx, cfg.Name, cfg.Crons); err != nil {
-			return nil, err
-		}
-		res.Crons = cfg.Crons
-	}
+	res.URLs = append(res.URLs, routes...)
+	res.Crons = cfg.Crons
 
 	res.Timing.RoutesMs = time.Since(t0).Milliseconds()
 	res.Timing.TotalMs = time.Since(totalStart).Milliseconds()

@@ -1,6 +1,6 @@
 # sky
 
-Deploys Cloudflare Workers from one static Go binary, without Node, Wrangler or `node_modules`.
+Deploys any Cloudflare Worker from one static Go binary, without Node, Wrangler or `node_modules`.
 
 - Bundles ES modules and TypeScript with embedded esbuild. Text, HTML and SQL imports are inlined; `.wasm` and `.bin` upload as separate modules.
 - Uploads static assets by content hash, so only changed files are sent. Supports `_headers`, `_redirects` and `.assetsignore`.
@@ -33,11 +33,11 @@ sky doctor [--json]
 
 `--preview pr-12` uploads an unpublished version of the same Worker at `https://pr-12-<worker>.<account>.workers.dev`. It uses the live secrets and bindings, and leaves the live version, domains, schedules and database schemas alone. The Worker must already exist and allow preview URLs. Cloudflare refuses `secret put` while the newest version is an unpublished preview; deploy the live version again first.
 
-`secret put` reads the value from stdin. `--skip-routes` leaves custom domains and zone routes alone, for tokens without zone access.
+`secret put` reads the value from stdin only, so it stays out of the shell history. `--skip-routes` leaves custom domains and zone routes alone, for tokens without zone access.
 
 ## Configuration
 
-sky reads the first of `sky.toml`, `wrangler.jsonc`, `wrangler.json` and `wrangler.toml`. All use [Wrangler's keys](https://developers.cloudflare.com/workers/wrangler/configuration/), plus `domains` as a shorthand for Custom Domains. A setting sky does not support is an error, never ignored.
+sky reads `sky.toml`, or `wrangler.jsonc` if there is none. Both use [Wrangler's keys](https://developers.cloudflare.com/workers/wrangler/configuration/), plus `domains` as a shorthand for Custom Domains. A setting sky does not support is an error, never ignored.
 
 ```toml
 name = "example"

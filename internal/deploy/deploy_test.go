@@ -2,13 +2,14 @@ package deploy_test
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/beint-no/sky/internal/cfapi"
@@ -53,11 +54,14 @@ GREETING = "hello"
 	// Full deploy against mock Cloudflare API.
 	ok := func(w http.ResponseWriter, result any) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": result})
+		_ = json.MarshalWrite(w, map[string]any{"success": true, "result": result})
 	}
+	var mu sync.Mutex
 	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/accounts/a1/workers/scripts/sky-demo/assets-upload-session":
 			ok(w, map[string]any{"jwt": "done-jwt", "buckets": [][]string{}})
@@ -104,9 +108,12 @@ d1_databases = [{ binding = "DB", database_name = "db", database_id = "d1", migr
 	os.Mkdir(filepath.Join(dir, "migrations"), 0o700)
 	os.WriteFile(filepath.Join(dir, "migrations", "0001.sql"), []byte("CREATE TABLE t (id)"), 0o600)
 
+	var mu sync.Mutex
 	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
