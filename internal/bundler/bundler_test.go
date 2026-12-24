@@ -99,3 +99,37 @@ func TestWasmUploadsAsSeparateModule(t *testing.T) {
 		t.Fatalf("unexpected bundle:\n%s", code)
 	}
 }
+
+func TestPrebuiltWorkerKeepsLinkedSourceMap(t *testing.T) {
+	noBundle := true
+	for _, tc := range []struct {
+		name, comment string
+		modules       int
+	}{
+		{"linked", "//# sourceMappingURL=worker.js.map\n", 2},
+		{"missing", "//# sourceMappingURL=other.js.map\n", 1},
+		{"outside the folder", "//# sourceMappingURL=../worker.js.map\n", 1},
+		{"none", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := "export default {};\n" + tc.comment
+			if err := os.WriteFile(filepath.Join(dir, "worker.js"), []byte(script), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "worker.js.map"), []byte(`{"version":3}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			res, err := bundler.Bundle(&config.WorkerConfig{Dir: dir, Main: "worker.js", NoBundle: &noBundle}, bundler.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Modules) != tc.modules || res.MainModule != "worker.js" || string(res.Modules[0].Content) != script {
+				t.Fatalf("got %d modules, main %q", len(res.Modules), res.MainModule)
+			}
+			if tc.modules == 2 && (res.Modules[1].Name != "worker.js.map" || res.Modules[1].ContentType != "application/source-map") {
+				t.Fatalf("unexpected source map module %+v", res.Modules[1])
+			}
+		})
+	}
+}

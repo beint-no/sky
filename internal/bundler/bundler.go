@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -69,7 +70,15 @@ func Bundle(cfg *config.WorkerConfig, opts Options) (*Result, error) {
 			ContentType: "application/javascript+module",
 			Content:     data,
 		}
-		return finalizeResult(name, []Module{mod}, nil), nil
+		modules := []Module{mod}
+		sourceMap, err := prebuiltSourceMap(mainAbs, data)
+		if err != nil {
+			return nil, err
+		}
+		if sourceMap != nil {
+			modules = append(modules, *sourceMap)
+		}
+		return finalizeResult(name, modules, nil), nil
 	}
 
 	minify := opts.Minify
@@ -171,6 +180,29 @@ func Bundle(cfg *config.WorkerConfig, opts Options) (*Result, error) {
 	}
 
 	return finalizeResult(mainName, append(modules, imported...), warnings), nil
+}
+
+var sourceMapComment = regexp.MustCompile(`(?m)^//# sourceMappingURL=(\S+)\s*\z`)
+
+// prebuiltSourceMap returns the source map a prebuilt entrypoint links to when it
+// sits next to the entrypoint, so production stack traces stay readable.
+func prebuiltSourceMap(mainAbs string, script []byte) (*Module, error) {
+	match := sourceMapComment.FindSubmatch(script)
+	if match == nil {
+		return nil, nil
+	}
+	name := string(match[1])
+	if name != filepath.Base(name) || filepath.Ext(name) != ".map" {
+		return nil, nil
+	}
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(mainAbs), name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read source map %q: %w", name, err)
+	}
+	return &Module{Name: name, ContentType: "application/source-map", Content: content}, nil
 }
 
 // moduleImports uploads .wasm and .bin imports as separate modules, which is the
