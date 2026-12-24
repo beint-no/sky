@@ -170,7 +170,7 @@ func TestUploadAssetsBulkAndDedup(t *testing.T) {
 func TestUploadWorkerMetadataAndMigrations(t *testing.T) {
 	var capturedMeta map[string]any
 	var capturedModule string
-	var capturedModuleCT string
+	var capturedModuleCT, capturedInherit string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -181,6 +181,7 @@ func TestUploadWorkerMetadataAndMigrations(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodPut && r.URL.Path == "/accounts/acct-1/workers/scripts/my-worker":
+			capturedInherit = r.URL.Query().Get("bindings_inherit")
 			_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			if err != nil {
 				t.Errorf("parse multipart: %v", err)
@@ -219,6 +220,7 @@ func TestUploadWorkerMetadataAndMigrations(t *testing.T) {
 		Main:              "index.js",
 		CompatibilityDate: "2026-12-16",
 		KeepVars:          &keepVars,
+		Secrets:           []string{"EXISTING", "SUPPLIED"},
 		Vars:              map[string]string{"ENV": "prod"},
 		Assets: &config.AssetsConfig{
 			Directory:        "./public",
@@ -251,9 +253,9 @@ func TestUploadWorkerMetadataAndMigrations(t *testing.T) {
 				Content:     []byte(`export default { fetch() { return new Response("ok"); } };`),
 			}},
 		},
-		Assets:      &assets.Bundle{Headers: "/*\n  X-Test: 1\n"},
-		AssetsJWT:   "jwt-final",
-		KeepSecrets: true,
+		Assets:    &assets.Bundle{Headers: "/*\n  X-Test: 1\n"},
+		AssetsJWT: "jwt-final",
+		Secrets:   map[string]string{"SUPPLIED": "value"},
 	})
 	if err != nil {
 		t.Fatalf("UploadWorker failed: %v", err)
@@ -269,6 +271,19 @@ func TestUploadWorkerMetadataAndMigrations(t *testing.T) {
 	kb, _ := json.Marshal(capturedMeta["keep_bindings"])
 	if string(kb) != `["plain_text","json","secret_text","secret_key"]` {
 		t.Fatalf("unexpected keep_bindings: %s", kb)
+	}
+
+	// Declared secrets are inherited strictly unless this deploy supplies them.
+	if capturedInherit != "strict" {
+		t.Fatalf("expected bindings_inherit=strict, got %q", capturedInherit)
+	}
+	types := map[string]string{}
+	for _, b := range capturedMeta["bindings"].([]any) {
+		m := b.(map[string]any)
+		types[m["name"].(string)] += m["type"].(string)
+	}
+	if types["EXISTING"] != "inherit" || types["SUPPLIED"] != "secret_text" {
+		t.Fatalf("unexpected secret bindings: %v", types)
 	}
 
 	// Verify migrations skipped v1 (already applied) and only uploaded v2 with old_tag=v1.
@@ -312,11 +327,15 @@ func TestSubdomainDomainsRoutesCronsSecretsAndTurnstile(t *testing.T) {
 				cfOK(w, []map[string]string{})
 			}
 
-		case r.Method == http.MethodPut && r.URL.Path == "/accounts/acct-1/workers/domains":
-			var body map[string]string
+		case r.Method == http.MethodPut && r.URL.Path == "/accounts/acct-1/workers/scripts/w/domains/records":
+			var body struct {
+				Origins []struct{ Hostname string }
+			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			putDomains = append(putDomains, body["hostname"]+":"+body["zone_id"])
-			cfOK(w, map[string]string{"id": "dom-1", "hostname": body["hostname"], "zone_id": body["zone_id"], "service": body["service"]})
+			for _, o := range body.Origins {
+				putDomains = append(putDomains, o.Hostname)
+			}
+			cfOK(w, []any{})
 
 		case r.Method == http.MethodGet && r.URL.Path == "/zones/zone-eteo/workers/routes":
 			cfOK(w, []map[string]string{{"id": "r1", "pattern": "eteo.no/*", "script": "w"}})
@@ -369,18 +388,17 @@ func TestSubdomainDomainsRoutesCronsSecretsAndTurnstile(t *testing.T) {
 	client := &cfapi.Client{BaseURL: srv.URL, APIToken: "tok", AccountID: "acct-1"}
 	ctx := context.Background()
 
-	if _, err := client.SetSubdomain(ctx, "w", false, false); err != nil {
+	if _, err := client.SetSubdomain(ctx, "w", false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if subdomainHeader != "2025-08-01" {
 		t.Fatalf("expected Cloudflare-Workers-Script-Api-Date=2025-08-01, got %q", subdomainHeader)
 	}
 
-	// Custom domain subdomain lookup walks app.eteo.no -> eteo.no!
-	if _, err := client.SyncCustomDomains(ctx, "w", []string{"app.eteo.no"}); err != nil {
+	if err := client.SyncCustomDomains(ctx, "w", []string{"app.eteo.no"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(putDomains) != 1 || putDomains[0] != "app.eteo.no:zone-eteo" {
+	if len(putDomains) != 1 || putDomains[0] != "app.eteo.no" {
 		t.Fatalf("unexpected custom domains: %v", putDomains)
 	}
 

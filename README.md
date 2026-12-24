@@ -1,53 +1,65 @@
 # sky
 
-Fast, zero-Node native Cloudflare Workers deployer, bundler, and config engine in Go.
+Deploys Cloudflare Workers from one static Go binary, without Node, Wrangler or `node_modules`.
 
-Replaces `wrangler`, `cf`, `workerd`, `miniflare`, `npm ci`, and hundreds of megabytes of `node_modules` with a single static Go binary.
-
-## Features
-
-- **Pure-Go Config Engine (`github.com/beint-no/sky/pkg/config`)**: Zero Node.js required. Auto-detects and parses:
-  - `sky.toml` (clean declarative native format)
-  - `cloudflare.config.ts` (+ companion `wrangler.config.ts`), including `defineConfig(({ mode }) => ...)` conditional spreads, `bindings.*`, `exports.*`, and `triggers.*`
-  - `wrangler.jsonc` / `wrangler.json` (stateful comment & trailing-comma stripper that preserves URLs in strings)
-  - `wrangler.toml`
-- **Embedded Native Go Bundler**: Embeds `esbuild/pkg/api` directly inside the binary (zero subprocesses, zero Node). Supports ESM Workers, TypeScript, JSON/text/HTML/SQL/WASM imports, and assets-only Workers.
-- **Direct Cloudflare REST API v4 Client**:
-  - Content-hashed 3-step Workers Static Assets upload (BLAKE3 manifest hashing matching Wrangler 100%, `.assetsignore`, `_headers`, `_redirects`, concurrent bucket uploads, and deduplication).
-  - Multipart ES-module Worker upload with full binding metadata (`plain_text`, `json`, `secret_text`, `assets`, `send_email`, `durable_object_namespace`, `d1`, `r2_bucket`, `kv_namespace`, `images`, `ratelimit`, `service`), `keep_bindings` (never wipes existing secrets), Durable Object `exports` and incremental `migrations`, `observability`, `placement`, and `limits`.
-  - Post-deploy sync for `workers.dev` / `preview_urls`, Custom Domains, Zone Routes, and Cron Triggers.
-  - Worker Secrets (`list`, `put`, `delete`) and Turnstile widget inspection/domain authorization (`get`, `ensure-domain`).
+- Bundles ES modules and TypeScript with embedded esbuild. Text, HTML and SQL imports are inlined; `.wasm` and `.bin` upload as separate modules.
+- Uploads static assets by content hash, so only changed files are sent. Supports `_headers`, `_redirects` and `.assetsignore`.
+- Uploads code, bindings, Durable Object classes and assets as one version. Existing secrets are kept, and a deploy fails if a secret in `secrets.required` is missing.
+- Makes `domains` the Worker's complete set of Custom Domains and `triggers.crons` its complete set of schedules (an empty list clears them). Zone routes are only added.
 
 ## Install
 
 ```sh
-make install
+go install github.com/beint-no/sky/cmd/sky@latest
 ```
 
-Or download a prebuilt binary from [GitHub Releases](https://github.com/beint-no/sky/releases).
+Prebuilt macOS and Linux binaries with checksums are on the [releases page](https://github.com/beint-no/sky/releases).
 
 ## Usage
 
+Set `CLOUDFLARE_API_TOKEN`, and `CLOUDFLARE_ACCOUNT_ID` if the token can reach more than one account.
+
 ```sh
-sky deploy [dir] [--dry-run] [--json] [--mode ci] [--env name] [--secrets-file path]
-sky bundle [dir] [--out file] [--json] [--mode ci] [--minify]
-sky inspect [dir] [--json] [--mode ci] [--env name]
-sky secret list|put|delete [dir] [--name worker]
+sky deploy [dir] [--dry-run] [--json] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
+sky bundle [dir] [--out file] [--json] [--minify] [--sourcemap]
+sky inspect [dir] [--json]
+sky secret list|put|delete [KEY] [dir] [--name worker]
 sky turnstile get <sitekey> [--json]
 sky turnstile ensure-domain <sitekey> <domain> [--invisible=true] [--json]
 sky delete <worker-name>
 sky doctor [--json]
-sky version
 ```
 
-### Credentials
+`secret put` reads the value from stdin. `--skip-routes` leaves custom domains and zone routes alone, for tokens without zone access.
 
-Set `CLOUDFLARE_API_TOKEN` and (optionally) `CLOUDFLARE_ACCOUNT_ID` (auto-discovered if the token has access to a single account).
+## Configuration
 
-## Go Library Usage
+sky reads the first of `sky.toml`, `wrangler.jsonc`, `wrangler.json` and `wrangler.toml`. All use [Wrangler's keys](https://developers.cloudflare.com/workers/wrangler/configuration/), plus `domains` as a shorthand for Custom Domains. A setting sky does not support is an error, never ignored.
 
-Other Go tools (such as `lyn`) can parse any Cloudflare Worker config directly without Node.js:
+```toml
+name = "example"
+main = "worker.js"
+compatibility_date = "2026-12-16"
+workers_dev = false
+preview_urls = false
+domains = ["example.com"]
+secrets.required = ["API_KEY"]
 
-```go
-cfg, err := config.Load(dir, config.LoadOptions{})
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "404-page"
+run_worker_first = ["/api/*"]
+
+[[durable_objects.bindings]]
+name = "STATE"
+class_name = "State"
+
+[exports.State]
+type = "durable-object"
+storage = "sqlite"
 ```
+
+sky has no local runtime. To run a Worker locally, use `npx wrangler dev -c sky.toml`.
+
+Go programs can read the same configuration with `config.Load(dir)` from `github.com/beint-no/sky/pkg/config`.

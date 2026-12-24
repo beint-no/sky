@@ -17,22 +17,9 @@ type Format string
 
 const (
 	FormatSkyTOML      Format = "sky.toml"
-	FormatCloudflareTS Format = "cloudflare.config.ts"
 	FormatWranglerJSON Format = "wrangler.jsonc"
 	FormatWranglerTOML Format = "wrangler.toml"
 )
-
-// LoadOptions controls how dynamic configs (like cloudflare.config.ts) and
-// Wrangler environments are evaluated.
-type LoadOptions struct {
-	// Mode is passed as { mode } to defineConfig(({ mode }) => ...).
-	// When empty, mode is undefined (matching `cf` and `lyn`).
-	Mode string
-	// IsPreview is passed as { isPreview } to defineConfig(({ isPreview }) => ...).
-	IsPreview bool
-	// Env selects a named Wrangler environment under "env.<name>".
-	Env string
-}
 
 // WorkerConfig is the normalized, format-independent Cloudflare Worker configuration.
 type WorkerConfig struct {
@@ -78,11 +65,10 @@ type WorkerConfig struct {
 	Migrations []MigrationConfig       `json:"migrations,omitempty"`
 	Exports    map[string]ExportConfig `json:"exports,omitempty"`
 
-	// Observability, placement, limits, and build hook.
+	// Observability, placement and limits.
 	Observability *ObservabilityConfig `json:"observability,omitempty"`
 	Placement     *PlacementConfig     `json:"placement,omitempty"`
 	Limits        *LimitsConfig        `json:"limits,omitempty"`
-	Build         *BuildConfig         `json:"build,omitempty"`
 }
 
 // AssetsConfig describes Workers Static Assets settings.
@@ -179,34 +165,6 @@ func (r *RunWorkerFirst) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// UnmarshalTOML decodes a TOML boolean or string array into RunWorkerFirst.
-func (r *RunWorkerFirst) UnmarshalTOML(v any) error {
-	switch x := v.(type) {
-	case bool:
-		r.All = &x
-		r.Patterns = nil
-		return nil
-	case []any:
-		patterns := make([]string, 0, len(x))
-		for _, item := range x {
-			s, ok := item.(string)
-			if !ok {
-				return fmt.Errorf("run_worker_first elements must be strings, got %T", item)
-			}
-			patterns = append(patterns, s)
-		}
-		r.All = nil
-		r.Patterns = patterns
-		return nil
-	case []string:
-		r.All = nil
-		r.Patterns = slices.Clone(x)
-		return nil
-	default:
-		return fmt.Errorf("run_worker_first must be a boolean or list of strings, got %T", v)
-	}
-}
-
 // RouteConfig represents a Cloudflare Zone Route attached to a Worker.
 type RouteConfig struct {
 	Pattern  string `json:"pattern"`
@@ -219,7 +177,6 @@ type D1Binding struct {
 	Binding      string `json:"binding"`
 	DatabaseName string `json:"database_name,omitempty"`
 	DatabaseID   string `json:"database_id"`
-	Jurisdiction string `json:"jurisdiction,omitempty"`
 }
 
 // R2Binding binds an R2 object storage bucket.
@@ -301,7 +258,7 @@ type MigrationConfig struct {
 	TransferredClasses []TransferredClass `json:"transferred_classes,omitempty"`
 }
 
-// ExportConfig describes a Worker export declaration (such as Durable Object SQLite exports in cf/config).
+// ExportConfig declares a Durable Object class the Worker exports.
 type ExportConfig struct {
 	Type    string `json:"type"`
 	Storage string `json:"storage,omitempty"`
@@ -338,64 +295,6 @@ type PlacementConfig struct {
 // LimitsConfig configures runtime CPU limits.
 type LimitsConfig struct {
 	CPUMs int `json:"cpu_ms,omitempty"`
-}
-
-// StringOrSlice unmarshals either a single string or a list of strings.
-type StringOrSlice []string
-
-// UnmarshalJSON decodes either a JSON string or array of strings.
-func (s *StringOrSlice) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		*s = nil
-		return nil
-	}
-	if trimmed[0] == '[' {
-		var list []string
-		if err := json.Unmarshal(trimmed, &list); err != nil {
-			return err
-		}
-		*s = list
-		return nil
-	}
-	var single string
-	if err := json.Unmarshal(trimmed, &single); err != nil {
-		return err
-	}
-	*s = []string{single}
-	return nil
-}
-
-// UnmarshalTOML decodes either a TOML string or array of strings.
-func (s *StringOrSlice) UnmarshalTOML(v any) error {
-	switch x := v.(type) {
-	case string:
-		*s = []string{x}
-		return nil
-	case []any:
-		out := make([]string, 0, len(x))
-		for _, item := range x {
-			str, ok := item.(string)
-			if !ok {
-				return fmt.Errorf("expected string element, got %T", item)
-			}
-			out = append(out, str)
-		}
-		*s = out
-		return nil
-	case []string:
-		*s = slices.Clone(x)
-		return nil
-	default:
-		return fmt.Errorf("expected string or array of strings, got %T", v)
-	}
-}
-
-// BuildConfig configures a custom pre-deploy build hook.
-type BuildConfig struct {
-	Command  string        `json:"command,omitempty"`
-	Cwd      string        `json:"cwd,omitempty"`
-	WatchDir StringOrSlice `json:"watch_dir,omitempty"`
 }
 
 // AllRoutePatterns returns all custom domains and zone route patterns combined,
@@ -448,7 +347,6 @@ var detectOrder = []struct {
 	format   Format
 }{
 	{"sky.toml", FormatSkyTOML},
-	{"cloudflare.config.ts", FormatCloudflareTS},
 	{"wrangler.jsonc", FormatWranglerJSON},
 	{"wrangler.json", FormatWranglerJSON},
 	{"wrangler.toml", FormatWranglerTOML},
@@ -466,12 +364,12 @@ func Detect(dir string) (configPath string, format Format, err error) {
 			return p, cand.format, nil
 		}
 	}
-	return "", "", fmt.Errorf("no Worker configuration found in %s (expected sky.toml, cloudflare.config.ts, wrangler.jsonc, wrangler.json, or wrangler.toml)", absDir)
+	return "", "", fmt.Errorf("no Worker configuration found in %s (expected sky.toml, wrangler.jsonc, wrangler.json, or wrangler.toml)", absDir)
 }
 
-// Load reads and parses the Worker configuration from a directory or direct config file path.
-// Zero Node.js or external tools are required.
-func Load(path string, opts LoadOptions) (*WorkerConfig, error) {
+// Load reads the Worker configuration from a directory or config file path. A
+// setting sky does not deploy is an error, so it is never dropped silently.
+func Load(path string) (*WorkerConfig, error) {
 	if path == "" {
 		path = "."
 	}
@@ -493,42 +391,31 @@ func Load(path string, opts LoadOptions) (*WorkerConfig, error) {
 		}
 	} else {
 		configPath = absPath
-		switch filepath.Base(absPath) {
-		case "sky.toml":
+		switch strings.ToLower(filepath.Ext(absPath)) {
+		case ".toml":
 			format = FormatSkyTOML
-		case "cloudflare.config.ts":
-			format = FormatCloudflareTS
-		case "wrangler.jsonc", "wrangler.json":
-			format = FormatWranglerJSON
-		case "wrangler.toml":
-			format = FormatWranglerTOML
-		default:
-			switch strings.ToLower(filepath.Ext(absPath)) {
-			case ".toml":
-				format = FormatSkyTOML
-			case ".json", ".jsonc":
-				format = FormatWranglerJSON
-			case ".ts", ".mts", ".js", ".mjs":
-				format = FormatCloudflareTS
-			default:
-				return nil, fmt.Errorf("unsupported config file %s", absPath)
+			if filepath.Base(absPath) == "wrangler.toml" {
+				format = FormatWranglerTOML
 			}
+		case ".json", ".jsonc":
+			format = FormatWranglerJSON
+		default:
+			return nil, fmt.Errorf("unsupported config file %s", absPath)
 		}
 	}
 
-	var cfg *WorkerConfig
-	switch format {
-	case FormatSkyTOML, FormatWranglerTOML:
-		cfg, err = loadTOML(configPath, format, opts)
-	case FormatWranglerJSON:
-		cfg, err = loadJSONC(configPath, opts)
-	case FormatCloudflareTS:
-		cfg, err = loadCloudflareTS(configPath, opts)
-	default:
-		return nil, fmt.Errorf("unsupported config format %q", format)
-	}
+	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
+	}
+	var cfg *WorkerConfig
+	if format == FormatWranglerJSON {
+		cfg, err = ParseJSONC(data)
+	} else {
+		cfg, err = ParseTOML(data)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Base(configPath), err)
 	}
 
 	cfg.Dir = filepath.Dir(configPath)
@@ -577,9 +464,18 @@ func validateConfig(cfg *WorkerConfig) error {
 		return errors.New("worker config is missing required field \"name\"")
 	}
 	if !cfg.HasWorkerScript() && !cfg.HasAssets() {
-		return fmt.Errorf("worker %q has neither a script entrypoint (main/entrypoint) nor an assets directory", cfg.Name)
+		return fmt.Errorf("worker %q has neither a script (main) nor an assets directory", cfg.Name)
+	}
+	if cfg.HasWorkerScript() && cfg.CompatibilityDate == "" {
+		return fmt.Errorf("worker %q is missing compatibility_date", cfg.Name)
+	}
+	if !cfg.HasWorkerScript() && cfg.Assets.RunWorkerFirst != nil {
+		return fmt.Errorf("worker %q sets assets.run_worker_first without a script (main)", cfg.Name)
+	}
+	for name, export := range cfg.Exports {
+		if export.Type != "durable-object" {
+			return fmt.Errorf("exports.%s has unsupported type %q (expected \"durable-object\")", name, export.Type)
+		}
 	}
 	return nil
 }
-
-func boolPtr(v bool) *bool { return &v }

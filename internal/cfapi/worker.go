@@ -20,12 +20,12 @@ import (
 // UploadWorkerRequest holds everything required to PUT a Worker script (and/or
 // static assets) to Cloudflare.
 type UploadWorkerRequest struct {
-	Config      *config.WorkerConfig
-	Bundle      *bundler.Result
-	Assets      *assets.Bundle
-	AssetsJWT   string
-	Secrets     map[string]string // Optional secrets applied atomically as secret_text bindings
-	KeepSecrets bool              // Default true when uploading via Deploy
+	Config    *config.WorkerConfig
+	Bundle    *bundler.Result
+	Assets    *assets.Bundle
+	AssetsJWT string
+	Secrets   map[string]string // Optional secrets applied atomically as secret_text bindings
+	Message   string            // Optional deployment message, such as a commit SHA
 }
 
 // WorkerUploadResult captures key fields returned by Cloudflare after uploading a Worker.
@@ -92,10 +92,14 @@ func (c *Client) UploadWorker(ctx context.Context, req UploadWorkerRequest) (*Wo
 		return nil, err
 	}
 
-	apiPath := fmt.Sprintf("/accounts/%s/workers/scripts/%s",
+	// Strict inheritance fails the upload when a declared secret is missing on the Worker.
+	apiPath := fmt.Sprintf("/accounts/%s/workers/scripts/%s?excludeScript=true&bindings_inherit=strict",
 		url.PathEscape(accountID), url.PathEscape(cfg.Name))
 	var res WorkerUploadResult
 	if err := c.doRequest(ctx, http.MethodPut, apiPath, mw.FormDataContentType(), body.Bytes(), "", nil, &res); err != nil {
+		if reqErr, ok := errors.AsType[*RequestError](err); ok && reqErr.HasCode(10057) {
+			return nil, fmt.Errorf("upload worker %q: declared secrets must exist on the Worker (sky secret put) or come from --secrets-file: %w", cfg.Name, err)
+		}
 		return nil, fmt.Errorf("upload worker %q: %w", cfg.Name, err)
 	}
 	return &res, nil
@@ -106,6 +110,9 @@ func (c *Client) UploadWorker(ctx context.Context, req UploadWorkerRequest) (*Wo
 func BuildWorkerMetadata(req UploadWorkerRequest, migrations map[string]any) map[string]any {
 	cfg := req.Config
 	meta := make(map[string]any)
+	if req.Message != "" {
+		meta["annotations"] = map[string]string{"workers/message": req.Message}
+	}
 
 	var assetsPayload map[string]any
 	if req.AssetsJWT != "" {
@@ -170,12 +177,7 @@ func BuildWorkerMetadata(req UploadWorkerRequest, migrations map[string]any) map
 	if cfg.KeepVars != nil && *cfg.KeepVars {
 		keepBindings = append(keepBindings, "plain_text", "json")
 	}
-	if req.KeepSecrets {
-		keepBindings = append(keepBindings, "secret_text", "secret_key")
-	}
-	if len(keepBindings) > 0 {
-		meta["keep_bindings"] = keepBindings
-	}
+	meta["keep_bindings"] = append(keepBindings, "secret_text", "secret_key")
 
 	if len(cfg.Exports) > 0 {
 		meta["exports"] = cfg.Exports
@@ -247,6 +249,13 @@ func buildBindingsMetadata(cfg *config.WorkerConfig, secrets map[string]string) 
 				"type": "secret_text",
 				"text": secrets[k],
 			})
+		}
+	}
+
+	// Declared secrets not supplied with this deploy must already exist on the Worker.
+	for _, name := range cfg.Secrets {
+		if _, supplied := secrets[name]; !supplied {
+			bindings = append(bindings, map[string]any{"name": name, "type": "inherit"})
 		}
 	}
 
