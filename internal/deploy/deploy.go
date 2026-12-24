@@ -16,13 +16,12 @@ import (
 // Options controls a `sky deploy` run.
 type Options struct {
 	Dir         string
-	Mode        string
-	Env         string
 	DryRun      bool
+	SkipRoutes  bool // Leave custom domains and zone routes as they are.
+	Message     string
 	Minify      bool
 	SourceMap   bool
 	SecretsFile string
-	Secrets     map[string]string
 	Client      *cfapi.Client // Optional injected client (tests); built from env if nil.
 }
 
@@ -38,21 +37,21 @@ type Timing struct {
 
 // Result summarizes the outcome of a deploy (or dry-run).
 type Result struct {
-	WorkerName    string                   `json:"worker_name"`
-	Format        config.Format            `json:"format"`
-	DryRun        bool                     `json:"dry_run"`
-	AssetsOnly    bool                     `json:"assets_only"`
-	MainModule    string                   `json:"main_module,omitempty"`
-	BundleBytes   int                      `json:"bundle_bytes,omitempty"`
-	GzipBytes     int                      `json:"gzip_bytes,omitempty"`
-	BundleWarns   []string                 `json:"bundle_warnings,omitempty"`
-	AssetsTotal   int                      `json:"assets_total,omitempty"`
-	AssetsUpload  *cfapi.AssetUploadResult `json:"assets_upload,omitempty"`
-	WorkerETag    string                   `json:"worker_etag,omitempty"`
-	URLs          []string                 `json:"urls,omitempty"`
-	Crons         []string                 `json:"crons,omitempty"`
-	Metadata      map[string]any           `json:"metadata,omitempty"`
-	Timing        Timing                   `json:"timing"`
+	WorkerName   string                   `json:"worker_name"`
+	Format       config.Format            `json:"format"`
+	DryRun       bool                     `json:"dry_run"`
+	AssetsOnly   bool                     `json:"assets_only"`
+	MainModule   string                   `json:"main_module,omitempty"`
+	BundleBytes  int                      `json:"bundle_bytes,omitempty"`
+	GzipBytes    int                      `json:"gzip_bytes,omitempty"`
+	BundleWarns  []string                 `json:"bundle_warnings,omitempty"`
+	AssetsTotal  int                      `json:"assets_total,omitempty"`
+	AssetsUpload *cfapi.AssetUploadResult `json:"assets_upload,omitempty"`
+	WorkerETag   string                   `json:"worker_etag,omitempty"`
+	URLs         []string                 `json:"urls,omitempty"`
+	Crons        []string                 `json:"crons,omitempty"`
+	Metadata     map[string]any           `json:"metadata,omitempty"`
+	Timing       Timing                   `json:"timing"`
 }
 
 // Run executes the end-to-end deployment pipeline:
@@ -63,10 +62,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	// 1. Load config (pure Go, zero Node).
 	t0 := time.Now()
-	cfg, err := config.Load(opts.Dir, config.LoadOptions{
-		Mode: opts.Mode,
-		Env:  opts.Env,
-	})
+	cfg, err := config.Load(opts.Dir)
 	if err != nil {
 		return nil, err
 	}
@@ -75,21 +71,14 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	res.Format = cfg.Format
 
 	// Load optional secrets file.
-	secrets := make(map[string]string)
-	for k, v := range opts.Secrets {
-		secrets[k] = v
-	}
+	var secrets map[string]string
 	if opts.SecretsFile != "" {
 		raw, err := os.ReadFile(opts.SecretsFile)
 		if err != nil {
 			return nil, fmt.Errorf("read secrets file %q: %w", opts.SecretsFile, err)
 		}
-		var fileSecrets map[string]string
-		if err := json.Unmarshal(raw, &fileSecrets); err != nil {
+		if err := json.Unmarshal(raw, &secrets); err != nil {
 			return nil, fmt.Errorf("parse secrets file %q as JSON object of string values: %w", opts.SecretsFile, err)
-		}
-		for k, v := range fileSecrets {
-			secrets[k] = v
 		}
 	}
 
@@ -128,12 +117,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			dryJWT = "<dry-run-assets-jwt>"
 		}
 		res.Metadata = cfapi.BuildWorkerMetadata(cfapi.UploadWorkerRequest{
-			Config:      cfg,
-			Bundle:      bundleRes,
-			Assets:      assetBundle,
-			AssetsJWT:   dryJWT,
-			Secrets:     secrets,
-			KeepSecrets: true,
+			Config:    cfg,
+			Bundle:    bundleRes,
+			Assets:    assetBundle,
+			AssetsJWT: dryJWT,
+			Secrets:   secrets,
+			Message:   opts.Message,
 		}, nil)
 		for _, d := range cfg.Domains {
 			res.URLs = append(res.URLs, "https://"+d)
@@ -171,12 +160,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// 6. Upload Worker script + metadata.
 	t0 = time.Now()
 	workerRes, err := client.UploadWorker(ctx, cfapi.UploadWorkerRequest{
-		Config:      cfg,
-		Bundle:      bundleRes,
-		Assets:      assetBundle,
-		AssetsJWT:   assetsJWT,
-		Secrets:     secrets,
-		KeepSecrets: true,
+		Config:    cfg,
+		Bundle:    bundleRes,
+		Assets:    assetBundle,
+		AssetsJWT: assetsJWT,
+		Secrets:   secrets,
+		Message:   opts.Message,
 	})
 	if err != nil {
 		return nil, err
@@ -192,17 +181,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	} else if len(cfg.Domains) > 0 || len(cfg.Routes) > 0 {
 		wantWorkersDev = false
 	}
-	wantPreviews := false
-	if cfg.PreviewURLs != nil {
-		wantPreviews = *cfg.PreviewURLs
-	} else if cfg.WorkersDev != nil && *cfg.WorkersDev {
-		wantPreviews = true
-	}
-
-	if cfg.WorkersDev != nil || cfg.PreviewURLs != nil {
-		if _, err := client.SetSubdomain(ctx, cfg.Name, wantWorkersDev, wantPreviews); err != nil {
-			return nil, err
-		}
+	if _, err := client.SetSubdomain(ctx, cfg.Name, wantWorkersDev, cfg.PreviewURLs); err != nil {
+		return nil, err
 	}
 	if wantWorkersDev {
 		if sub, err := client.GetAccountSubdomain(ctx); err == nil && sub != "" {
@@ -210,8 +190,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	if len(cfg.Domains) > 0 {
-		if _, err := client.SyncCustomDomains(ctx, cfg.Name, cfg.Domains); err != nil {
+	if len(cfg.Domains) > 0 && !opts.SkipRoutes {
+		if err := client.SyncCustomDomains(ctx, cfg.Name, cfg.Domains); err != nil {
 			return nil, err
 		}
 		for _, d := range cfg.Domains {
@@ -219,7 +199,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	if len(cfg.Routes) > 0 {
+	if len(cfg.Routes) > 0 && !opts.SkipRoutes {
 		syncedRoutes, err := client.SyncRoutes(ctx, cfg.Name, cfg.Routes)
 		if err != nil {
 			return nil, err
@@ -227,7 +207,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		res.URLs = append(res.URLs, syncedRoutes...)
 	}
 
-	if len(cfg.Crons) > 0 {
+	if cfg.Crons != nil {
 		if err := client.SyncCrons(ctx, cfg.Name, cfg.Crons); err != nil {
 			return nil, err
 		}

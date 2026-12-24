@@ -23,7 +23,7 @@ import (
 
 // Version is updated for releases and checked by the release workflow.
 var (
-	Version  = "1.0.0"
+	Version  = "1.1.0"
 	released = ""
 )
 
@@ -86,12 +86,12 @@ func fullVersion() string {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, `sky %s — fast, zero-Node native Cloudflare Workers deployer & bundler
+	fmt.Fprintf(w, `sky %s deploys Cloudflare Workers without Node
 
 Usage:
-  sky deploy [dir] [--dry-run] [--json] [--mode ci] [--env name] [--secrets-file path]
-  sky bundle [dir] [--out file] [--json] [--mode ci] [--env name] [--minify]
-  sky inspect [dir] [--json] [--mode ci] [--env name]
+  sky deploy [dir] [--dry-run] [--json] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
+  sky bundle [dir] [--out file] [--json] [--minify] [--sourcemap]
+  sky inspect [dir] [--json]
   sky secret list [dir] [--name worker] [--json]
   sky secret put <KEY> [dir] [--name worker] [--value val]
   sky secret delete <KEY> [dir] [--name worker]
@@ -101,8 +101,7 @@ Usage:
   sky doctor [--json]
   sky version
 
-Supported configs (auto-detected, zero Node.js):
-  sky.toml, cloudflare.config.ts (+ wrangler.config.ts), wrangler.jsonc, wrangler.json, wrangler.toml
+Configs (first match): sky.toml, wrangler.jsonc, wrangler.json, wrangler.toml
 
 Environment:
   CLOUDFLARE_API_TOKEN    Cloudflare API token (recommended)
@@ -158,11 +157,12 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 	fs.SetOutput(stdout)
 	dryRun := fs.Bool("dry-run", false, "bundle and validate without uploading to Cloudflare")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	mode := fs.String("mode", "", "config mode passed to defineConfig(({ mode }) => ...)")
-	envName := fs.String("env", "", "named Wrangler environment")
 	minify := fs.Bool("minify", false, "minify Worker bundle")
 	sourcemap := fs.Bool("sourcemap", false, "emit and upload Worker source map")
 	secretsFile := fs.String("secrets-file", "", "JSON file of secret key/value pairs to bind atomically")
+
+	skipRoutes := fs.Bool("skip-routes", false, "leave custom domains and zone routes as they are")
+	message := fs.String("message", "", "deployment message, such as a commit SHA")
 
 	if err := parseFlagsReordered(fs, args); err != nil {
 		return err
@@ -174,12 +174,12 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 
 	res, err := deploy.Run(ctx, deploy.Options{
 		Dir:         dir,
-		Mode:        *mode,
-		Env:         *envName,
 		DryRun:      *dryRun,
 		Minify:      *minify,
 		SourceMap:   *sourcemap,
 		SecretsFile: *secretsFile,
+		SkipRoutes:  *skipRoutes,
+		Message:     *message,
 	})
 	if err != nil {
 		return err
@@ -223,8 +223,6 @@ func cmdBundle(args []string, stdout io.Writer) error {
 	fs.SetOutput(stdout)
 	outFile := fs.String("out", "", "write bundled main module to this file path")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	mode := fs.String("mode", "", "config mode")
-	envName := fs.String("env", "", "named Wrangler environment")
 	minify := fs.Bool("minify", false, "minify Worker bundle")
 	sourcemap := fs.Bool("sourcemap", false, "emit source map")
 
@@ -237,7 +235,7 @@ func cmdBundle(args []string, stdout io.Writer) error {
 	}
 
 	start := time.Now()
-	cfg, err := config.Load(dir, config.LoadOptions{Mode: *mode, Env: *envName})
+	cfg, err := config.Load(dir)
 	if err != nil {
 		return err
 	}
@@ -308,8 +306,6 @@ func cmdInspect(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(stdout)
 	asJSON := fs.Bool("json", false, "output normalized WorkerConfig as JSON")
-	mode := fs.String("mode", "", "config mode")
-	envName := fs.String("env", "", "named Wrangler environment")
 
 	if err := parseFlagsReordered(fs, args); err != nil {
 		return err
@@ -319,7 +315,7 @@ func cmdInspect(args []string, stdout io.Writer) error {
 		dir = fs.Arg(0)
 	}
 
-	cfg, err := config.Load(dir, config.LoadOptions{Mode: *mode, Env: *envName})
+	cfg, err := config.Load(dir)
 	if err != nil {
 		return err
 	}
@@ -391,7 +387,7 @@ func cmdSecret(ctx context.Context, args []string, stdin io.Reader, stdout io.Wr
 		if dirArg == "" {
 			dirArg = "."
 		}
-		cfg, err := config.Load(dirArg, config.LoadOptions{})
+		cfg, err := config.Load(dirArg)
 		if err != nil {
 			return "", "", err
 		}
@@ -598,7 +594,6 @@ func cmdDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 		"version":    fullVersion(),
 		"go_version": runtime.Version(),
 		"platform":   runtime.GOOS + "/" + runtime.GOARCH,
-		"node_free":  true,
 	}
 
 	var issues []string
@@ -629,7 +624,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 	}
 
-	if cfg, err := config.Load(".", config.LoadOptions{}); err == nil {
+	if cfg, err := config.Load("."); err == nil {
 		report["cwd_config"] = map[string]any{
 			"name":   cfg.Name,
 			"format": cfg.Format,
@@ -647,7 +642,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 	} else {
-		fmt.Fprintf(stdout, "sky %s (%s %s/%s, zero-Node native)\n", fullVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(stdout, "sky %s (%s %s/%s)\n", fullVersion(), runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		fmt.Fprintf(stdout, "  auth:      %v", report["auth"])
 		if ts, ok := report["token_status"]; ok {
 			fmt.Fprintf(stdout, " (status: %v)", ts)

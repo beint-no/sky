@@ -3,11 +3,14 @@ package bundler
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/evanw/esbuild/pkg/api"
 
@@ -74,31 +77,36 @@ func Bundle(cfg *config.WorkerConfig, opts Options) (*Result, error) {
 		minify = true
 	}
 
+	var imported []Module
 	outDir := filepath.Join(cfg.Dir, ".sky-virtual-out")
 	sourcemap := api.SourceMapNone
 	if opts.SourceMap {
-		sourcemap = api.SourceMapExternal
+		sourcemap = api.SourceMapLinked
 	}
 
 	buildOpts := api.BuildOptions{
-		EntryPoints:   []string{mainAbs},
-		AbsWorkingDir: cfg.Dir,
-		Outdir:        outDir,
-		EntryNames:    "worker",
-		AssetNames:    "[name]-[hash]",
-		Bundle:        true,
-		Write:         false,
-		Format:        api.FormatESModule,
-		Platform:      api.PlatformNeutral,
-		MainFields:    []string{"browser", "module", "main"},
-		Conditions:    []string{"workerd", "worker", "browser", "import"},
-		Target:        api.ES2024,
-		External:      []string{"cloudflare:*", "node:*"},
-		KeepNames:     true,
+		EntryPoints:       []string{mainAbs},
+		AbsWorkingDir:     cfg.Dir,
+		Outdir:            outDir,
+		EntryNames:        "worker",
+		Bundle:            true,
+		Write:             false,
+		Format:            api.FormatESModule,
+		Platform:          api.PlatformBrowser,
+		Conditions:        []string{"workerd", "worker", "browser"},
+		Target:            api.ES2024,
+		External:          []string{"cloudflare:*", "node:*"},
+		KeepNames:         true,
 		MinifyWhitespace:  minify,
 		MinifyIdentifiers: minify,
 		MinifySyntax:      minify,
-		Sourcemap:     sourcemap,
+		Sourcemap:         sourcemap,
+		Define: map[string]string{
+			"process.env.NODE_ENV":            `"production"`,
+			"global.process.env.NODE_ENV":     `"production"`,
+			"globalThis.process.env.NODE_ENV": `"production"`,
+		},
+		Plugins: []api.Plugin{moduleImports(&imported)},
 		Loader: map[string]api.Loader{
 			".js":   api.LoaderJS,
 			".mjs":  api.LoaderJS,
@@ -111,7 +119,6 @@ func Bundle(cfg *config.WorkerConfig, opts Options) (*Result, error) {
 			".txt":  api.LoaderText,
 			".html": api.LoaderText,
 			".sql":  api.LoaderText,
-			".wasm": api.LoaderFile,
 		},
 	}
 
@@ -163,7 +170,37 @@ func Bundle(cfg *config.WorkerConfig, opts Options) (*Result, error) {
 		mainName = modules[0].Name
 	}
 
-	return finalizeResult(mainName, modules, warnings), nil
+	return finalizeResult(mainName, append(modules, imported...), warnings), nil
+}
+
+// moduleImports uploads .wasm and .bin imports as separate modules, which is the
+// only way the Workers runtime loads them.
+func moduleImports(modules *[]Module) api.Plugin {
+	return api.Plugin{Name: "modules", Setup: func(build api.PluginBuild) {
+		var mu sync.Mutex
+		build.OnResolve(api.OnResolveOptions{Filter: `\.(wasm(\?module)?|bin)$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+			if args.PluginData != nil {
+				return api.OnResolveResult{}, nil
+			}
+			resolved := build.Resolve(strings.TrimSuffix(args.Path, "?module"), api.ResolveOptions{
+				Importer: args.Importer, ResolveDir: args.ResolveDir, Kind: args.Kind, PluginData: true,
+			})
+			if len(resolved.Errors) > 0 {
+				return api.OnResolveResult{Errors: resolved.Errors}, nil
+			}
+			content, err := os.ReadFile(resolved.Path)
+			if err != nil {
+				return api.OnResolveResult{}, err
+			}
+			name := fmt.Sprintf("%x-%s", sha256.Sum256(content), filepath.Base(resolved.Path))[56:]
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.ContainsFunc(*modules, func(m Module) bool { return m.Name == name }) {
+				*modules = append(*modules, Module{Name: name, ContentType: moduleContentType(name), Content: content})
+			}
+			return api.OnResolveResult{Path: "./" + name, External: true}, nil
+		})
+	}}
 }
 
 func finalizeResult(mainName string, modules []Module, warnings []string) *Result {

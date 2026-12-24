@@ -17,7 +17,8 @@ type SubdomainStatus struct {
 }
 
 // SetSubdomain updates a Worker's workers.dev and preview URL availability.
-func (c *Client) SetSubdomain(ctx context.Context, scriptName string, enabled, previewsEnabled bool) (*SubdomainStatus, error) {
+// A nil previewsEnabled leaves the choice to Cloudflare's default.
+func (c *Client) SetSubdomain(ctx context.Context, scriptName string, enabled bool, previewsEnabled *bool) (*SubdomainStatus, error) {
 	accountID, err := c.ResolveAccountID(ctx)
 	if err != nil {
 		return nil, err
@@ -27,11 +28,12 @@ func (c *Client) SetSubdomain(ctx context.Context, scriptName string, enabled, p
 	headers := map[string]string{
 		"Cloudflare-Workers-Script-Api-Date": "2025-08-01",
 	}
+	body := map[string]bool{"enabled": enabled}
+	if previewsEnabled != nil {
+		body["previews_enabled"] = *previewsEnabled
+	}
 	var out SubdomainStatus
-	if err := c.doJSON(ctx, http.MethodPost, apiPath, map[string]bool{
-		"enabled":          enabled,
-		"previews_enabled": previewsEnabled,
-	}, &out, headers); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, apiPath, body, &out, headers); err != nil {
 		return nil, fmt.Errorf("update subdomain for %q: %w", scriptName, err)
 	}
 	return &out, nil
@@ -114,46 +116,28 @@ func extractHost(input string) string {
 	return strings.ToLower(s)
 }
 
-// CustomDomainRecord represents a Worker Custom Domain attached via PUT /workers/domains.
-type CustomDomainRecord struct {
-	ID          string `json:"id"`
-	Hostname    string `json:"hostname"`
-	Service     string `json:"service"`
-	Environment string `json:"environment"`
-	ZoneID      string `json:"zone_id"`
-	ZoneName    string `json:"zone_name"`
-}
-
-// SyncCustomDomains idempotently attaches each custom domain to scriptName via
-// PUT /accounts/{id}/workers/domains.
-func (c *Client) SyncCustomDomains(ctx context.Context, scriptName string, domains []string) ([]CustomDomainRecord, error) {
-	if len(domains) == 0 {
-		return nil, nil
-	}
+// SyncCustomDomains makes domains the Worker's complete set of Custom Domains,
+// detaching any that are no longer configured.
+func (c *Client) SyncCustomDomains(ctx context.Context, scriptName string, domains []string) error {
 	accountID, err := c.ResolveAccountID(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	apiPath := fmt.Sprintf("/accounts/%s/workers/domains", url.PathEscape(accountID))
-	records := make([]CustomDomainRecord, 0, len(domains))
-
+	origins := make([]map[string]string, 0, len(domains))
 	for _, domain := range domains {
-		zoneID, err := c.ResolveZoneID(ctx, domain)
-		if err != nil {
-			return nil, fmt.Errorf("resolve zone for custom domain %q: %w", domain, err)
-		}
-		var rec CustomDomainRecord
-		if err := c.doJSON(ctx, http.MethodPut, apiPath, map[string]string{
-			"environment": "production",
-			"hostname":    domain,
-			"service":     scriptName,
-			"zone_id":     zoneID,
-		}, &rec, nil); err != nil {
-			return nil, fmt.Errorf("sync custom domain %q: %w", domain, err)
-		}
-		records = append(records, rec)
+		origins = append(origins, map[string]string{"hostname": domain})
 	}
-	return records, nil
+	apiPath := fmt.Sprintf("/accounts/%s/workers/scripts/%s/domains/records",
+		url.PathEscape(accountID), url.PathEscape(scriptName))
+	if err := c.doJSON(ctx, http.MethodPut, apiPath, map[string]any{
+		"override_scope":               true,
+		"override_existing_origin":     true,
+		"override_existing_dns_record": true,
+		"origins":                      origins,
+	}, nil, nil); err != nil {
+		return fmt.Errorf("sync custom domains %s: %w", strings.Join(domains, ", "), err)
+	}
+	return nil
 }
 
 // SyncRoutes idempotently ensures every Cloudflare Zone Route in routes points
@@ -223,11 +207,8 @@ func (c *Client) SyncRoutes(ctx context.Context, scriptName string, routes []con
 }
 
 // SyncCrons updates a Worker's cron triggers via
-// PUT /accounts/{id}/workers/scripts/{name}/schedules.
+// PUT /accounts/{id}/workers/scripts/{name}/schedules. An empty list removes them all.
 func (c *Client) SyncCrons(ctx context.Context, scriptName string, crons []string) error {
-	if len(crons) == 0 {
-		return nil
-	}
 	accountID, err := c.ResolveAccountID(ctx)
 	if err != nil {
 		return err

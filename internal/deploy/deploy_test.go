@@ -24,7 +24,7 @@ main = "worker.js"
 compatibility_date = "2026-12-16"
 workers_dev = true
 preview_urls = false
-crons = ["*/15 * * * *"]
+triggers.crons = ["*/15 * * * *"]
 
 [assets]
 directory = "./public"

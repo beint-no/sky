@@ -19,7 +19,7 @@ jobs:
       - name: Check that the tag matches the source
         run: grep -q "Version  *= \"${GITHUB_REF_NAME#v}\"" internal/cli/cli.go
       - name: Run unit tests
-        run: go test -short -count=1 ./...
+        run: go test -count=1 ./...
       - name: Build release binaries
         run: |
           mkdir -p dist

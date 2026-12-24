@@ -1,11 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
+	"io"
 	"slices"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 )
 
 // StripJSONC converts JSONC (JSON with // line comments, /* */ block comments,
@@ -99,44 +103,51 @@ func isJSONWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-type rawWranglerConfig struct {
-	Name               string                    `json:"name"`
-	AccountID          string                    `json:"account_id"`
-	Main               string                    `json:"main"`
-	CompatibilityDate  string                    `json:"compatibility_date"`
-	CompatibilityFlags []string                  `json:"compatibility_flags"`
-	WorkersDev         *bool                     `json:"workers_dev"`
-	PreviewURLs        *bool                     `json:"preview_urls"`
-	KeepVars           *bool                     `json:"keep_vars"`
-	NoBundle           *bool                     `json:"no_bundle"`
-	Minify             *bool                     `json:"minify"`
-	Assets             *AssetsConfig             `json:"assets"`
-	Route              json.RawMessage           `json:"route"`
-	Routes             []json.RawMessage         `json:"routes"`
-	Triggers           *rawWranglerTriggers      `json:"triggers"`
-	Vars               map[string]any            `json:"vars"`
-	D1Databases        []D1Binding               `json:"d1_databases"`
-	R2Buckets          []R2Binding               `json:"r2_buckets"`
-	KVNamespaces       []KVBinding               `json:"kv_namespaces"`
-	DurableObjects     *rawWranglerDOs           `json:"durable_objects"`
-	SendEmail          []SendEmailBinding        `json:"send_email"`
-	RateLimits         []RateLimitBinding        `json:"ratelimits"`
-	Services           []ServiceBinding          `json:"services"`
-	Images             *ImagesBinding            `json:"images"`
-	Migrations         []MigrationConfig         `json:"migrations"`
-	Exports            map[string]ExportConfig   `json:"exports"`
-	Observability      *ObservabilityConfig      `json:"observability"`
-	Placement          *PlacementConfig          `json:"placement"`
-	Limits             *LimitsConfig             `json:"limits"`
-	Build              *BuildConfig              `json:"build"`
-	Env                map[string]rawWranglerConfig `json:"env"`
+// rawConfig is Wrangler's schema plus the domains shorthand, shared by TOML and JSONC.
+type rawConfig struct {
+	Schema             string                  `json:"$schema"`
+	Dev                json.RawMessage         `json:"dev"` // Local development only.
+	Name               string                  `json:"name"`
+	AccountID          string                  `json:"account_id"`
+	Main               string                  `json:"main"`
+	CompatibilityDate  string                  `json:"compatibility_date"`
+	CompatibilityFlags []string                `json:"compatibility_flags"`
+	WorkersDev         *bool                   `json:"workers_dev"`
+	PreviewURLs        *bool                   `json:"preview_urls"`
+	KeepVars           *bool                   `json:"keep_vars"`
+	NoBundle           *bool                   `json:"no_bundle"`
+	Minify             *bool                   `json:"minify"`
+	Assets             *AssetsConfig           `json:"assets"`
+	Domains            []string                `json:"domains"`
+	Route              json.RawMessage         `json:"route"`
+	Routes             []json.RawMessage       `json:"routes"`
+	Triggers           *rawTriggers            `json:"triggers"`
+	Vars               map[string]any          `json:"vars"`
+	Secrets            *rawSecrets             `json:"secrets"`
+	D1Databases        []D1Binding             `json:"d1_databases"`
+	R2Buckets          []R2Binding             `json:"r2_buckets"`
+	KVNamespaces       []KVBinding             `json:"kv_namespaces"`
+	DurableObjects     *rawDurableObjects      `json:"durable_objects"`
+	SendEmail          []SendEmailBinding      `json:"send_email"`
+	RateLimits         []RateLimitBinding      `json:"ratelimits"`
+	Services           []ServiceBinding        `json:"services"`
+	Images             *ImagesBinding          `json:"images"`
+	Migrations         []MigrationConfig       `json:"migrations"`
+	Exports            map[string]ExportConfig `json:"exports"`
+	Observability      *ObservabilityConfig    `json:"observability"`
+	Placement          *PlacementConfig        `json:"placement"`
+	Limits             *LimitsConfig           `json:"limits"`
 }
 
-type rawWranglerTriggers struct {
+type rawTriggers struct {
 	Crons []string `json:"crons"`
 }
 
-type rawWranglerDOs struct {
+type rawSecrets struct {
+	Required []string `json:"required"`
+}
+
+type rawDurableObjects struct {
 	Bindings []DurableObjectBinding `json:"bindings"`
 }
 
@@ -147,120 +158,47 @@ type rawRouteObject struct {
 	CustomDomain bool   `json:"custom_domain"`
 }
 
-func loadJSONC(path string, opts LoadOptions) (*WorkerConfig, error) {
-	data, err := os.ReadFile(path)
+// ParseTOML parses a sky.toml or wrangler.toml document.
+func ParseTOML(data []byte) (*WorkerConfig, error) {
+	var doc map[string]any
+	if err := toml.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return nil, err
 	}
-	return ParseWranglerJSONC(data, opts)
+	return parse(encoded)
 }
 
-// ParseWranglerJSONC parses a wrangler.jsonc or wrangler.json document.
-func ParseWranglerJSONC(data []byte, opts LoadOptions) (*WorkerConfig, error) {
-	clean := StripJSONC(data)
-	var raw rawWranglerConfig
-	if err := json.Unmarshal(clean, &raw); err != nil {
-		return nil, fmt.Errorf("parse wrangler jsonc: %w", err)
-	}
-	if opts.Env != "" {
-		envCfg, ok := raw.Env[opts.Env]
-		if !ok {
-			return nil, fmt.Errorf("environment %q not found in wrangler config", opts.Env)
-		}
-		raw = mergeWranglerEnv(raw, envCfg, opts.Env)
-	}
-	return convertRawWrangler(&raw)
+// ParseJSONC parses a wrangler.jsonc or wrangler.json document.
+func ParseJSONC(data []byte) (*WorkerConfig, error) {
+	return parse(StripJSONC(data))
 }
 
-func mergeWranglerEnv(base, ov rawWranglerConfig, envName string) rawWranglerConfig {
-	out := base
-	if ov.Name != "" {
-		out.Name = ov.Name
-	} else if base.Name != "" {
-		out.Name = base.Name + "-" + envName
+func parse(data []byte) (*WorkerConfig, error) {
+	var raw rawConfig
+	if err := decodeStrict(data, &raw); err != nil {
+		return nil, err
 	}
-	if ov.AccountID != "" {
-		out.AccountID = ov.AccountID
-	}
-	if ov.Main != "" {
-		out.Main = ov.Main
-	}
-	if ov.CompatibilityDate != "" {
-		out.CompatibilityDate = ov.CompatibilityDate
-	}
-	if len(ov.CompatibilityFlags) > 0 {
-		out.CompatibilityFlags = ov.CompatibilityFlags
-	}
-	if ov.WorkersDev != nil {
-		out.WorkersDev = ov.WorkersDev
-	}
-	if ov.PreviewURLs != nil {
-		out.PreviewURLs = ov.PreviewURLs
-	}
-	if ov.KeepVars != nil {
-		out.KeepVars = ov.KeepVars
-	}
-	if ov.Assets != nil {
-		out.Assets = ov.Assets
-	}
-	if len(ov.Route) > 0 {
-		out.Route = ov.Route
-	}
-	if len(ov.Routes) > 0 {
-		out.Routes = ov.Routes
-	}
-	if ov.Triggers != nil {
-		out.Triggers = ov.Triggers
-	}
-	if ov.Vars != nil {
-		out.Vars = ov.Vars
-	}
-	if ov.D1Databases != nil {
-		out.D1Databases = ov.D1Databases
-	}
-	if ov.R2Buckets != nil {
-		out.R2Buckets = ov.R2Buckets
-	}
-	if ov.KVNamespaces != nil {
-		out.KVNamespaces = ov.KVNamespaces
-	}
-	if ov.DurableObjects != nil {
-		out.DurableObjects = ov.DurableObjects
-	}
-	if ov.SendEmail != nil {
-		out.SendEmail = ov.SendEmail
-	}
-	if ov.RateLimits != nil {
-		out.RateLimits = ov.RateLimits
-	}
-	if ov.Services != nil {
-		out.Services = ov.Services
-	}
-	if ov.Images != nil {
-		out.Images = ov.Images
-	}
-	if ov.Migrations != nil {
-		out.Migrations = ov.Migrations
-	}
-	if ov.Exports != nil {
-		out.Exports = ov.Exports
-	}
-	if ov.Observability != nil {
-		out.Observability = ov.Observability
-	}
-	if ov.Placement != nil {
-		out.Placement = ov.Placement
-	}
-	if ov.Limits != nil {
-		out.Limits = ov.Limits
-	}
-	if ov.Build != nil {
-		out.Build = ov.Build
-	}
-	return out
+	return convert(&raw)
 }
 
-func convertRawWrangler(raw *rawWranglerConfig) (*WorkerConfig, error) {
+// decodeStrict rejects unknown fields and keeps the exact digits of numeric vars.
+func decodeStrict(data []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected data after the configuration object")
+	}
+	return nil
+}
+
+func convert(raw *rawConfig) (*WorkerConfig, error) {
 	cfg := &WorkerConfig{
 		Name:               raw.Name,
 		AccountID:          raw.AccountID,
@@ -273,6 +211,7 @@ func convertRawWrangler(raw *rawWranglerConfig) (*WorkerConfig, error) {
 		NoBundle:           raw.NoBundle,
 		Minify:             raw.Minify,
 		Assets:             raw.Assets,
+		Domains:            slices.Clone(raw.Domains),
 		D1Databases:        raw.D1Databases,
 		R2Buckets:          raw.R2Buckets,
 		KVNamespaces:       raw.KVNamespaces,
@@ -285,14 +224,16 @@ func convertRawWrangler(raw *rawWranglerConfig) (*WorkerConfig, error) {
 		Observability:      raw.Observability,
 		Placement:          raw.Placement,
 		Limits:             raw.Limits,
-		Build:              raw.Build,
 	}
 
 	if raw.DurableObjects != nil {
 		cfg.DurableObjects = raw.DurableObjects.Bindings
 	}
 	if raw.Triggers != nil {
-		cfg.Crons = slices.Clone(raw.Triggers.Crons)
+		cfg.Crons = raw.Triggers.Crons // An explicit empty list removes all schedules.
+	}
+	if raw.Secrets != nil {
+		cfg.Secrets = raw.Secrets.Required
 	}
 
 	if len(raw.Vars) > 0 {
@@ -333,7 +274,7 @@ func convertRawWrangler(raw *rawWranglerConfig) (*WorkerConfig, error) {
 			continue
 		}
 		var obj rawRouteObject
-		if err := json.Unmarshal(entry, &obj); err != nil {
+		if err := decodeStrict(entry, &obj); err != nil {
 			return nil, fmt.Errorf("parse route object: %w", err)
 		}
 		if obj.Pattern == "" {
