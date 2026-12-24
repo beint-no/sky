@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/beint-no/sky/internal/assets"
@@ -50,12 +51,20 @@ type Result struct {
 	WorkerETag   string                   `json:"worker_etag,omitempty"`
 	URLs         []string                 `json:"urls,omitempty"`
 	Crons        []string                 `json:"crons,omitempty"`
+	Migrations   []DatabaseMigrations     `json:"d1_migrations,omitempty"`
 	Metadata     map[string]any           `json:"metadata,omitempty"`
 	Timing       Timing                   `json:"timing"`
 }
 
+// DatabaseMigrations lists the migrations applied to one D1 database, or on a
+// dry-run every migration found on disk.
+type DatabaseMigrations struct {
+	Binding string   `json:"binding"`
+	Names   []string `json:"names"`
+}
+
 // Run executes the end-to-end deployment pipeline:
-// config parse -> esbuild bundle -> static assets scan & upload -> worker upload -> subdomain/domains/routes/crons sync.
+// config parse -> esbuild bundle -> static assets scan & upload -> D1 migrations -> worker upload -> subdomain/domains/routes/crons sync.
 func Run(ctx context.Context, opts Options) (*Result, error) {
 	totalStart := time.Now()
 	res := &Result{DryRun: opts.DryRun}
@@ -110,8 +119,31 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		res.Timing.AssetsMs = time.Since(t0).Milliseconds()
 	}
 
+	migrations := make(map[string][]cfapi.D1Migration)
+	for _, db := range cfg.D1Databases {
+		if db.MigrationsDir == "" {
+			continue
+		}
+		dir := db.MigrationsDir
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(cfg.Dir, dir)
+		}
+		if migrations[db.Binding], err = cfapi.LoadD1Migrations(dir); err != nil {
+			return nil, err
+		}
+	}
+
 	// Dry-run stops before touching Cloudflare's API.
 	if opts.DryRun {
+		for _, db := range cfg.D1Databases {
+			var names []string
+			for _, m := range migrations[db.Binding] {
+				names = append(names, m.Name)
+			}
+			if len(names) > 0 {
+				res.Migrations = append(res.Migrations, DatabaseMigrations{Binding: db.Binding, Names: names})
+			}
+		}
 		dryJWT := ""
 		if assetBundle != nil {
 			dryJWT = "<dry-run-assets-jwt>"
@@ -157,7 +189,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		res.Timing.AssetsMs += time.Since(t0).Milliseconds()
 	}
 
-	// 6. Upload Worker script + metadata.
+	// 6. Bring D1 schemas up to date before the code that needs them goes live.
+	for _, db := range cfg.D1Databases {
+		applied, err := client.ApplyD1Migrations(ctx, db.DatabaseID, db.MigrationsTable, migrations[db.Binding])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", db.Binding, err)
+		}
+		if len(applied) > 0 {
+			res.Migrations = append(res.Migrations, DatabaseMigrations{Binding: db.Binding, Names: applied})
+		}
+	}
+
+	// 7. Upload Worker script + metadata.
 	t0 = time.Now()
 	workerRes, err := client.UploadWorker(ctx, cfapi.UploadWorkerRequest{
 		Config:    cfg,
@@ -173,7 +216,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	res.WorkerETag = workerRes.ETag
 	res.Timing.UploadMs = time.Since(t0).Milliseconds()
 
-	// 7. Post-deploy sync: subdomain, custom domains, zone routes, cron triggers.
+	// 8. Post-deploy sync: subdomain, custom domains, zone routes, cron triggers.
 	t0 = time.Now()
 	wantWorkersDev := true
 	if cfg.WorkersDev != nil {

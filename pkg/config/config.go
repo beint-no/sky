@@ -177,6 +177,10 @@ type D1Binding struct {
 	Binding      string `json:"binding"`
 	DatabaseName string `json:"database_name,omitempty"`
 	DatabaseID   string `json:"database_id"`
+
+	// MigrationsDir holds the .sql files a deploy applies before the Worker goes live.
+	MigrationsDir   string `json:"migrations_dir,omitempty"`
+	MigrationsTable string `json:"migrations_table,omitempty"`
 }
 
 // R2Binding binds an R2 object storage bucket.
