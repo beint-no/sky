@@ -63,6 +63,6 @@ type = "durable-object"
 storage = "sqlite"
 ```
 
-sky has no local runtime. To run a Worker locally, use `npx wrangler dev -c sky.toml`.
+sky has no local runtime. To run a Worker locally, use `wrangler dev -c sky.toml`.
 
 Go programs can read the same configuration with `config.Load(dir)` from `github.com/beint-no/sky/pkg/config`.
