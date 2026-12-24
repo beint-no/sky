@@ -3,9 +3,10 @@ package cfapi
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -55,7 +56,7 @@ func (c *Client) UploadWorker(ctx context.Context, req UploadWorkerRequest) (*Wo
 	}
 
 	metadata := BuildWorkerMetadata(req, migrationsPayload)
-	metaJSON, err := json.Marshal(metadata)
+	metaJSON, err := json.Marshal(metadata, json.Deterministic(true))
 	if err != nil {
 		return nil, fmt.Errorf("marshal worker metadata: %w", err)
 	}
@@ -219,51 +220,30 @@ func buildBindingsMetadata(cfg *config.WorkerConfig, secrets map[string]string) 
 	bindings := make([]map[string]any, 0)
 
 	// Plain text vars (sorted for deterministic output).
-	if len(cfg.Vars) > 0 {
-		keys := make([]string, 0, len(cfg.Vars))
-		for k := range cfg.Vars {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			bindings = append(bindings, map[string]any{
-				"name": k,
-				"type": "plain_text",
-				"text": cfg.Vars[k],
-			})
-		}
+	for _, k := range slices.Sorted(maps.Keys(cfg.Vars)) {
+		bindings = append(bindings, map[string]any{
+			"name": k,
+			"type": "plain_text",
+			"text": cfg.Vars[k],
+		})
 	}
 
 	// JSON vars.
-	if len(cfg.JSONVars) > 0 {
-		keys := make([]string, 0, len(cfg.JSONVars))
-		for k := range cfg.JSONVars {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			bindings = append(bindings, map[string]any{
-				"name": k,
-				"type": "json",
-				"json": cfg.JSONVars[k],
-			})
-		}
+	for _, k := range slices.Sorted(maps.Keys(cfg.JSONVars)) {
+		bindings = append(bindings, map[string]any{
+			"name": k,
+			"type": "json",
+			"json": cfg.JSONVars[k],
+		})
 	}
 
 	// Inline secrets supplied at deploy time (e.g. --secrets-file).
-	if len(secrets) > 0 {
-		keys := make([]string, 0, len(secrets))
-		for k := range secrets {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			bindings = append(bindings, map[string]any{
-				"name": k,
-				"type": "secret_text",
-				"text": secrets[k],
-			})
-		}
+	for _, k := range slices.Sorted(maps.Keys(secrets)) {
+		bindings = append(bindings, map[string]any{
+			"name": k,
+			"type": "secret_text",
+			"text": secrets[k],
+		})
 	}
 
 	// Declared secrets not supplied with this deploy must already exist on the Worker.
@@ -408,8 +388,7 @@ func (c *Client) resolveMigrationsPayload(ctx context.Context, accountID, script
 		url.PathEscape(accountID), url.PathEscape(scriptName))
 	err := c.doJSON(ctx, http.MethodGet, svcPath, nil, &svc, nil)
 	if err != nil {
-		var reqErr *RequestError
-		if !errors.As(err, &reqErr) || !reqErr.IsNotFound() {
+		if reqErr, ok := errors.AsType[*RequestError](err); !ok || !reqErr.IsNotFound() {
 			return nil, err
 		}
 	} else if svc.DefaultEnvironment.Script != nil {

@@ -1,13 +1,11 @@
-package config_test
+package config
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/beint-no/sky/pkg/config"
 )
 
 func TestStripJSONC(t *testing.T) {
@@ -22,7 +20,7 @@ func TestStripJSONC(t *testing.T) {
 			"b", // trailing comma
 		],
 	}`
-	clean := config.StripJSONC([]byte(input))
+	clean := stripJSONC([]byte(input))
 	var got map[string]any
 	if err := json.Unmarshal(clean, &got); err != nil {
 		t.Fatalf("unmarshal stripped JSONC failed: %v\noutput:\n%s", err, clean)
@@ -36,7 +34,7 @@ func TestStripJSONC(t *testing.T) {
 }
 
 func TestTOMLAndJSONCShareOneSchema(t *testing.T) {
-	fromTOML, err := config.ParseTOML([]byte(`
+	fromTOML, err := parseTOML([]byte(`
 name = "demo"
 main = "worker.js"
 compatibility_date = "2026-12-16"
@@ -67,7 +65,7 @@ database_id = "uuid-1"
 	if err != nil {
 		t.Fatal(err)
 	}
-	fromJSONC, err := config.ParseJSONC([]byte(`{
+	fromJSONC, err := parseJSONC([]byte(`{
 		"$schema": "./node_modules/wrangler/config-schema.json", // editor only
 		"name": "demo", "main": "worker.js", "compatibility_date": "2026-12-16", "workers_dev": false,
 		"routes": [
@@ -103,15 +101,34 @@ func TestUnsupportedSettingsFail(t *testing.T) {
 		`assets = { directory = "./public", run_worker_frist = true }`,
 		`routes = [{ pattern = "example.com/*", zone = "example.com" }]`,
 	} {
-		if _, err := config.ParseTOML([]byte("name = \"demo\"\n" + src)); err == nil || !strings.Contains(err.Error(), "unknown field") {
-			t.Errorf("%s: expected an unknown field error, got %v", src, err)
+		if _, err := parseTOML([]byte("name = \"demo\"\n" + src)); err == nil || !strings.Contains(err.Error(), "unsupported setting") {
+			t.Errorf("%s: expected an unsupported setting error, got %v", src, err)
 		}
 	}
 }
 
 func TestEmptyCronListIsKept(t *testing.T) {
-	cfg, err := config.ParseTOML([]byte("name = \"demo\"\ntriggers.crons = []"))
+	cfg, err := parseTOML([]byte("name = \"demo\"\ntriggers.crons = []"))
 	if err != nil || cfg.Crons == nil || len(cfg.Crons) != 0 {
 		t.Fatalf("expected an explicit empty list, got %#v (%v)", cfg, err)
+	}
+}
+
+func TestJSONCKeepsOffsets(t *testing.T) {
+	src := "{\"a\": [1, /* x, ] */ 2, ], // \"c\"\n \"b\": \"\\\\\", \"d\": {\"e\": \"//\", },\n}"
+	got := string(stripJSONC([]byte(src)))
+	if len(got) != len(src) || strings.Count(got, "\n") != 2 {
+		t.Fatalf("offsets moved:\n%s", got)
+	}
+	var v struct {
+		A []int
+		B string
+		D map[string]string
+	}
+	if err := json.Unmarshal([]byte(got), &v, json.MatchCaseInsensitiveNames(true)); err != nil || len(v.A) != 2 || v.B != `\` || v.D["e"] != "//" {
+		t.Fatalf("%+v %v\n%s", v, err, got)
+	}
+	if _, err := parseJSONC([]byte(`{"name": "demo" /* never closed }`)); err == nil {
+		t.Fatal("expected an error for an unclosed comment")
 	}
 }

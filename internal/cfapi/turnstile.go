@@ -16,10 +16,10 @@ type TurnstileWidget struct {
 	Name           string   `json:"name"`
 	Mode           string   `json:"mode"`
 	Domains        []string `json:"domains"`
-	BotFightMode   *bool    `json:"bot_fight_mode,omitempty"`
+	BotFightMode   *bool    `json:"bot_fight_mode,omitzero"`
 	ClearanceLevel string   `json:"clearance_level,omitempty"`
-	EphemeralID    *bool    `json:"ephemeral_id,omitempty"`
-	Offlabel       *bool    `json:"offlabel,omitempty"`
+	EphemeralID    *bool    `json:"ephemeral_id,omitzero"`
+	Offlabel       *bool    `json:"offlabel,omitzero"`
 	Region         string   `json:"region,omitempty"`
 }
 

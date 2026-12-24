@@ -2,12 +2,13 @@ package cfapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -73,18 +74,15 @@ func (e *RequestError) HasCode(code int) bool {
 }
 
 type apiEnvelope struct {
-	Success  bool            `json:"success"`
-	Errors   []APIError      `json:"errors"`
-	Messages []APIError      `json:"messages"`
-	Result   json.RawMessage `json:"result"`
+	Success bool           `json:"success"`
+	Errors  []APIError     `json:"errors"`
+	Result  jsontext.Value `json:"result"`
 }
 
 // Client talks directly to Cloudflare's REST API v4 with zero Node/wrangler dependency.
 type Client struct {
 	BaseURL    string
 	APIToken   string
-	APIKey     string
-	APIEmail   string
 	AccountID  string
 	HTTPClient *http.Client
 	MaxRetries int
@@ -94,20 +92,17 @@ type Client struct {
 	zoneCache map[string]string
 }
 
-// NewFromEnv constructs a Client from standard Cloudflare environment variables
-// (CLOUDFLARE_API_TOKEN or CLOUDFLARE_API_KEY + CLOUDFLARE_EMAIL, and optional
-// CLOUDFLARE_ACCOUNT_ID).
+// NewFromEnv constructs a Client from CLOUDFLARE_API_TOKEN and, unless the
+// account is given, CLOUDFLARE_ACCOUNT_ID.
 func NewFromEnv(accountIDOverride string) (*Client, error) {
 	token := strings.TrimSpace(os.Getenv("CLOUDFLARE_API_TOKEN"))
-	apiKey := strings.TrimSpace(os.Getenv("CLOUDFLARE_API_KEY"))
-	apiEmail := strings.TrimSpace(os.Getenv("CLOUDFLARE_EMAIL"))
 	accountID := strings.TrimSpace(accountIDOverride)
 	if accountID == "" {
 		accountID = strings.TrimSpace(os.Getenv("CLOUDFLARE_ACCOUNT_ID"))
 	}
 
-	if token == "" && (apiKey == "" || apiEmail == "") {
-		return nil, errors.New("missing Cloudflare credentials: set CLOUDFLARE_API_TOKEN (or CLOUDFLARE_API_KEY + CLOUDFLARE_EMAIL)")
+	if token == "" {
+		return nil, errors.New("missing Cloudflare credentials: set CLOUDFLARE_API_TOKEN")
 	}
 
 	baseURL := strings.TrimSpace(os.Getenv("CLOUDFLARE_API_BASE_URL"))
@@ -118,12 +113,10 @@ func NewFromEnv(accountIDOverride string) (*Client, error) {
 	return &Client{
 		BaseURL:    strings.TrimRight(baseURL, "/"),
 		APIToken:   token,
-		APIKey:     apiKey,
-		APIEmail:   apiEmail,
 		AccountID:  accountID,
 		HTTPClient: defaultHTTPClient(),
 		MaxRetries: 4,
-		UserAgent:  "sky/1.0",
+		UserAgent:  "sky",
 		zoneCache:  make(map[string]string),
 	}, nil
 }
@@ -200,9 +193,6 @@ type TokenVerifyResult struct {
 
 // VerifyToken checks whether the current API token is active.
 func (c *Client) VerifyToken(ctx context.Context) (*TokenVerifyResult, error) {
-	if c.APIToken == "" {
-		return nil, errors.New("token verification requires CLOUDFLARE_API_TOKEN")
-	}
 	var res TokenVerifyResult
 	if err := c.doJSON(ctx, http.MethodGet, "/user/tokens/verify", nil, &res, nil); err != nil {
 		return nil, err
@@ -224,21 +214,6 @@ func (c *Client) GetAccountSubdomain(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return res.Subdomain, nil
-}
-
-func (c *Client) applyAuth(req *http.Request, customBearer string) {
-	if customBearer != "" {
-		req.Header.Set("Authorization", "Bearer "+customBearer)
-		return
-	}
-	if c.APIToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.APIToken)
-		return
-	}
-	if c.APIKey != "" && c.APIEmail != "" {
-		req.Header.Set("X-Auth-Key", c.APIKey)
-		req.Header.Set("X-Auth-Email", c.APIEmail)
-	}
 }
 
 func (c *Client) doJSON(ctx context.Context, method, apiPath string, body any, out any, headers map[string]string) error {
@@ -265,31 +240,26 @@ func (c *Client) doRequest(
 	headers map[string]string,
 	out any,
 ) error {
-	fullURL := c.baseURL() + apiPath
 	attempts := c.maxRetries()
 	var lastErr error
+	var wait time.Duration
 
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := range attempts {
 		if attempt > 0 {
-			if err := sleepWithContext(ctx, backoffDelay(attempt, 0)); err != nil {
+			if err := sleepWithContext(ctx, max(wait, backoffDelay(attempt))); err != nil {
 				return err
 			}
+			wait = 0
 		}
 
-		var bodyReader io.Reader
-		if body != nil {
-			bodyReader = bytes.NewReader(body)
-		}
-		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL()+apiPath, bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
-		c.applyAuth(req, customBearer)
+		req.Header.Set("Authorization", "Bearer "+cmp.Or(customBearer, c.APIToken))
+		req.Header.Set("User-Agent", c.UserAgent)
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
-		}
-		if c.UserAgent != "" {
-			req.Header.Set("User-Agent", c.UserAgent)
 		}
 		for k, v := range headers {
 			req.Header.Set(k, v)
@@ -303,64 +273,37 @@ func (c *Client) doRequest(
 			}
 			continue
 		}
-
-		respBytes, readErr := io.ReadAll(resp.Body)
+		respBytes, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-
-		if shouldRetryStatus(resp.StatusCode) && attempt+1 < attempts {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-			lastErr = &RequestError{
-				Method:     method,
-				Path:       apiPath,
-				StatusCode: resp.StatusCode,
-				RawBody:    string(respBytes),
-			}
-			if retryAfter > 0 {
-				if err := sleepWithContext(ctx, retryAfter); err != nil {
-					return err
-				}
-			}
+		if err != nil {
+			lastErr = err
 			continue
 		}
 
 		var env apiEnvelope
-		if jsonErr := json.Unmarshal(respBytes, &env); jsonErr == nil && (len(env.Errors) > 0 || env.Success || resp.StatusCode < 500) {
-			if resp.StatusCode >= 400 || !env.Success {
-				return &RequestError{
-					Method:     method,
-					Path:       apiPath,
-					StatusCode: resp.StatusCode,
-					Errors:     env.Errors,
-					RawBody:    string(respBytes),
-				}
+		parseErr := json.Unmarshal(respBytes, &env)
+		if parseErr == nil && env.Success && resp.StatusCode < 400 {
+			if out == nil || env.Result == nil {
+				return nil
 			}
-			if out != nil && len(env.Result) > 0 && string(env.Result) != "null" {
-				if err := json.Unmarshal(env.Result, out); err != nil {
-					return fmt.Errorf("decode cloudflare %s %s result: %w", method, apiPath, err)
-				}
+			if err := json.Unmarshal(env.Result, out); err != nil {
+				return fmt.Errorf("decode cloudflare %s %s result: %w", method, apiPath, err)
 			}
 			return nil
 		}
-
-		if resp.StatusCode >= 400 {
-			return &RequestError{
-				Method:     method,
-				Path:       apiPath,
-				StatusCode: resp.StatusCode,
-				RawBody:    string(respBytes),
-			}
+		lastErr = &RequestError{
+			Method:     method,
+			Path:       apiPath,
+			StatusCode: resp.StatusCode,
+			Errors:     env.Errors,
+			RawBody:    string(respBytes),
 		}
-		return nil
+		if !shouldRetryStatus(resp.StatusCode) {
+			return lastErr
+		}
+		wait = parseRetryAfter(resp.Header.Get("Retry-After"))
 	}
-
-	if lastErr != nil {
-		return lastErr
-	}
-	return fmt.Errorf("cloudflare %s %s failed after %d attempts", method, apiPath, attempts)
+	return lastErr
 }
 
 func shouldRetryStatus(code int) bool {
@@ -387,15 +330,8 @@ func parseRetryAfter(header string) time.Duration {
 	return 0
 }
 
-func backoffDelay(attempt int, minDelay time.Duration) time.Duration {
-	d := time.Duration(math.Pow(2, float64(attempt-1))) * 300 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
-	}
-	if minDelay > d {
-		return minDelay
-	}
-	return d
+func backoffDelay(attempt int) time.Duration {
+	return min(300*time.Millisecond<<(attempt-1), 5*time.Second)
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

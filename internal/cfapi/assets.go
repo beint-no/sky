@@ -2,9 +2,10 @@ package cfapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"mime/multipart"
@@ -16,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/beint-no/sky/internal/assets"
+	"github.com/beint-no/sky/internal/parallel"
 )
 
 const (
@@ -107,74 +109,33 @@ func (c *Client) UploadAssets(ctx context.Context, scriptName string, bundle *as
 		workBuckets = session.Buckets
 	}
 
-	if concurrency > len(workBuckets) {
-		concurrency = len(workBuckets)
-	}
-	if concurrency < 1 {
-		concurrency = 1
-	}
-
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	jobs := make(chan []string)
 	var (
-		wg            sync.WaitGroup
 		mu            sync.Mutex
 		completionJWT string
 		uploadedBytes int64
-		firstErr      error
 	)
-
-	worker := func() {
-		defer wg.Done()
-		for bucket := range jobs {
-			if uploadCtx.Err() != nil {
-				return
-			}
-			var jwt string
-			var nBytes int64
-			var err error
-			if claims.WranglerSingleAssetUploads {
-				jwt, nBytes, err = c.uploadSingleAsset(uploadCtx, accountID, session.JWT, bundle, bucket[0])
-			} else {
-				jwt, nBytes, err = c.uploadBulkBucket(uploadCtx, accountID, session.JWT, bundle, bucket)
-			}
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					cancel()
-				}
-				mu.Unlock()
-				return
-			}
-			mu.Lock()
-			uploadedBytes += nBytes
-			if jwt != "" {
-				completionJWT = jwt
-			}
-			mu.Unlock()
+	if err := parallel.Each(concurrency, len(workBuckets), func(i int) error {
+		var jwt string
+		var size int64
+		var err error
+		if claims.WranglerSingleAssetUploads {
+			jwt, size, err = c.uploadSingleAsset(uploadCtx, accountID, session.JWT, bundle, workBuckets[i][0])
+		} else {
+			jwt, size, err = c.uploadBulkBucket(uploadCtx, accountID, session.JWT, bundle, workBuckets[i])
 		}
-	}
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go worker()
-	}
-
-	for _, b := range workBuckets {
-		select {
-		case <-uploadCtx.Done():
-			break
-		case jobs <- b:
+		if err != nil {
+			cancel()
+			return err
 		}
-	}
-	close(jobs)
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
+		mu.Lock()
+		defer mu.Unlock()
+		uploadedBytes += size
+		completionJWT = cmp.Or(jwt, completionJWT)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if completionJWT == "" {
 		return nil, errors.New("asset upload completed without receiving a completion jwt from Cloudflare")
@@ -227,8 +188,11 @@ func (c *Client) uploadBulkBucket(ctx context.Context, accountID, uploadJWT stri
 		if err != nil {
 			return "", 0, err
 		}
-		b64 := base64.StdEncoding.EncodeToString(data)
-		if _, err := part.Write([]byte(b64)); err != nil {
+		encoder := base64.NewEncoder(base64.StdEncoding, part)
+		if _, err := encoder.Write(data); err != nil {
+			return "", 0, err
+		}
+		if err := encoder.Close(); err != nil {
 			return "", 0, err
 		}
 	}
