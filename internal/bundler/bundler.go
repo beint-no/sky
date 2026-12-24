@@ -3,10 +3,12 @@ package bundler
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -180,6 +182,19 @@ func Bundle(cfg *config.WorkerConfig, opts Options) (*Result, error) {
 	}
 
 	return finalizeResult(mainName, append(modules, imported...), warnings), nil
+}
+
+// RunBuildCommand runs the configuration's build.command in the Worker's directory.
+func RunBuildCommand(ctx context.Context, cfg *config.WorkerConfig) error {
+	if cfg.BuildCommand == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", cfg.BuildCommand)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = cfg.Dir, os.Stderr, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build command %q: %w", cfg.BuildCommand, err)
+	}
+	return nil
 }
 
 var sourceMapComment = regexp.MustCompile(`(?m)^//# sourceMappingURL=(\S+)\s*\z`)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/beint-no/sky/internal/assets"
@@ -20,11 +21,14 @@ type Options struct {
 	DryRun      bool
 	SkipRoutes  bool // Leave custom domains and zone routes as they are.
 	Message     string
+	Preview     string // Upload an unpublished version with its own URL instead of deploying.
 	Minify      bool
 	SourceMap   bool
 	SecretsFile string
 	Client      *cfapi.Client // Optional injected client (tests); built from env if nil.
 }
+
+var previewAlias = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
 
 // Timing reports wall-clock durations for each deployment phase.
 type Timing struct {
@@ -89,6 +93,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if err := json.Unmarshal(raw, &secrets); err != nil {
 			return nil, fmt.Errorf("parse secrets file %q as JSON object of string values: %w", opts.SecretsFile, err)
 		}
+	}
+
+	if opts.Preview != "" && (!previewAlias.MatchString(opts.Preview) || len(opts.Preview)+1+len(cfg.Name) > 63) {
+		return nil, fmt.Errorf("preview %q must be lowercase letters, digits and dashes, start with a letter and fit in 63 characters with the Worker name", opts.Preview)
+	}
+	if err := bundler.RunBuildCommand(ctx, cfg); err != nil {
+		return nil, err
 	}
 
 	// 2. Bundle Worker script in-memory with embedded esbuild.
@@ -191,6 +202,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	// 6. Bring D1 schemas up to date before the code that needs them goes live.
 	for _, db := range cfg.D1Databases {
+		if opts.Preview != "" {
+			break // A preview shares the live database, which must keep the live schema.
+		}
 		applied, err := client.ApplyD1Migrations(ctx, db.DatabaseID, db.MigrationsTable, migrations[db.Binding])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", db.Binding, err)
@@ -209,12 +223,23 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		AssetsJWT: assetsJWT,
 		Secrets:   secrets,
 		Message:   opts.Message,
+		Preview:   opts.Preview,
 	})
 	if err != nil {
 		return nil, err
 	}
 	res.WorkerETag = workerRes.ETag
 	res.Timing.UploadMs = time.Since(t0).Milliseconds()
+
+	if opts.Preview != "" {
+		sub, err := client.GetAccountSubdomain(ctx)
+		if err != nil {
+			return nil, err
+		}
+		res.URLs = []string{fmt.Sprintf("https://%s-%s.%s.workers.dev", opts.Preview, cfg.Name, sub)}
+		res.Timing.TotalMs = time.Since(totalStart).Milliseconds()
+		return res, nil
+	}
 
 	// 8. Post-deploy sync: subdomain, custom domains, zone routes, cron triggers.
 	t0 = time.Now()

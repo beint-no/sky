@@ -21,7 +21,7 @@ Prebuilt macOS and Linux binaries with checksums are on the [releases page](http
 Set `CLOUDFLARE_API_TOKEN`, and `CLOUDFLARE_ACCOUNT_ID` if the token can reach more than one account.
 
 ```sh
-sky deploy [dir] [--dry-run] [--json] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
+sky deploy [dir] [--dry-run] [--json] [--preview alias] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
 sky bundle [dir | entrypoint] [--out file] [--json] [--minify] [--sourcemap]
 sky inspect [dir] [--json]
 sky secret list|put|delete [KEY] [dir] [--name worker]
@@ -30,6 +30,8 @@ sky turnstile ensure-domain <sitekey> <domain> [--invisible=true] [--json]
 sky delete <worker-name>
 sky doctor [--json]
 ```
+
+`--preview pr-12` uploads an unpublished version of the same Worker at `https://pr-12-<worker>.<account>.workers.dev`. It uses the live secrets and bindings, and leaves the live version, domains, schedules and database schemas alone. The Worker must already exist and allow preview URLs. Cloudflare refuses `secret put` while the newest version is an unpublished preview; deploy the live version again first.
 
 `secret put` reads the value from stdin. `--skip-routes` leaves custom domains and zone routes alone, for tokens without zone access.
 

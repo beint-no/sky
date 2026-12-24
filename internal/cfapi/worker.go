@@ -26,6 +26,7 @@ type UploadWorkerRequest struct {
 	AssetsJWT string
 	Secrets   map[string]string // Optional secrets applied atomically as secret_text bindings
 	Message   string            // Optional deployment message, such as a commit SHA
+	Preview   string            // Upload an unpublished version under this preview alias
 }
 
 // WorkerUploadResult captures key fields returned by Cloudflare after uploading a Worker.
@@ -46,7 +47,7 @@ func (c *Client) UploadWorker(ctx context.Context, req UploadWorkerRequest) (*Wo
 	cfg := req.Config
 
 	var migrationsPayload map[string]any
-	if len(cfg.Exports) == 0 && len(cfg.Migrations) > 0 && !req.Bundle.AssetsOnly {
+	if len(cfg.Exports) == 0 && len(cfg.Migrations) > 0 && !req.Bundle.AssetsOnly && req.Preview == "" {
 		migrationsPayload, err = c.resolveMigrationsPayload(ctx, accountID, cfg.Name, cfg.Migrations)
 		if err != nil {
 			return nil, fmt.Errorf("resolve Durable Object migrations: %w", err)
@@ -95,8 +96,14 @@ func (c *Client) UploadWorker(ctx context.Context, req UploadWorkerRequest) (*Wo
 	// Strict inheritance fails the upload when a declared secret is missing on the Worker.
 	apiPath := fmt.Sprintf("/accounts/%s/workers/scripts/%s?excludeScript=true&bindings_inherit=strict",
 		url.PathEscape(accountID), url.PathEscape(cfg.Name))
+	method := http.MethodPut
+	if req.Preview != "" {
+		method = http.MethodPost
+		apiPath = fmt.Sprintf("/accounts/%s/workers/scripts/%s/versions?bindings_inherit=strict",
+			url.PathEscape(accountID), url.PathEscape(cfg.Name))
+	}
 	var res WorkerUploadResult
-	if err := c.doRequest(ctx, http.MethodPut, apiPath, mw.FormDataContentType(), body.Bytes(), "", nil, &res); err != nil {
+	if err := c.doRequest(ctx, method, apiPath, mw.FormDataContentType(), body.Bytes(), "", nil, &res); err != nil {
 		if reqErr, ok := errors.AsType[*RequestError](err); ok && reqErr.HasCode(10057) {
 			return nil, fmt.Errorf("upload worker %q: declared secrets must exist on the Worker (sky secret put) or come from --secrets-file: %w", cfg.Name, err)
 		}
@@ -110,8 +117,15 @@ func (c *Client) UploadWorker(ctx context.Context, req UploadWorkerRequest) (*Wo
 func BuildWorkerMetadata(req UploadWorkerRequest, migrations map[string]any) map[string]any {
 	cfg := req.Config
 	meta := make(map[string]any)
+	annotations := make(map[string]string)
 	if req.Message != "" {
-		meta["annotations"] = map[string]string{"workers/message": req.Message}
+		annotations["workers/message"] = req.Message
+	}
+	if req.Preview != "" {
+		annotations["workers/alias"] = req.Preview
+	}
+	if len(annotations) > 0 {
+		meta["annotations"] = annotations
 	}
 
 	var assetsPayload map[string]any
