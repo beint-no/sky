@@ -23,7 +23,7 @@ import (
 
 // Version is updated for releases and checked by the release workflow.
 var (
-	Version  = "1.2.0"
+	Version  = "1.3.0"
 	released = ""
 )
 
@@ -45,7 +45,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "deploy":
 		err = cmdDeploy(ctx, rest, stdout)
 	case "bundle":
-		err = cmdBundle(rest, stdout)
+		err = cmdBundle(ctx, rest, stdout)
 	case "inspect":
 		err = cmdInspect(rest, stdout)
 	case "secret", "secrets":
@@ -89,7 +89,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `sky %s deploys Cloudflare Workers without Node
 
 Usage:
-  sky deploy [dir] [--dry-run] [--json] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
+  sky deploy [dir] [--dry-run] [--json] [--preview alias] [--message text] [--secrets-file path] [--skip-routes] [--minify] [--sourcemap]
   sky bundle [dir | entrypoint] [--out file] [--json] [--minify] [--sourcemap]
   sky inspect [dir] [--json]
   sky secret list [dir] [--name worker] [--json]
@@ -162,6 +162,7 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 	secretsFile := fs.String("secrets-file", "", "JSON file of secret key/value pairs to bind atomically")
 
 	skipRoutes := fs.Bool("skip-routes", false, "leave custom domains and zone routes as they are")
+	preview := fs.String("preview", "", "upload an unpublished version with its own URL under this alias, such as pr-12")
 	message := fs.String("message", "", "deployment message, such as a commit SHA")
 
 	if err := parseFlagsReordered(fs, args); err != nil {
@@ -180,6 +181,7 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 		SecretsFile: *secretsFile,
 		SkipRoutes:  *skipRoutes,
 		Message:     *message,
+		Preview:     *preview,
 	})
 	if err != nil {
 		return err
@@ -192,6 +194,8 @@ func cmdDeploy(ctx context.Context, args []string, stdout io.Writer) error {
 	action := "Deployed"
 	if res.DryRun {
 		action = "Dry-run OK"
+	} else if *preview != "" {
+		action = "Uploaded preview of"
 	}
 	fmt.Fprintf(stdout, "%s %s (%s) in %dms\n", action, res.WorkerName, res.Format, res.Timing.TotalMs)
 	if res.AssetsOnly {
@@ -235,7 +239,7 @@ func bundleConfig(path string) (*config.WorkerConfig, error) {
 	return &config.WorkerConfig{Dir: filepath.Dir(abs), Main: filepath.Base(abs)}, nil
 }
 
-func cmdBundle(args []string, stdout io.Writer) error {
+func cmdBundle(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("bundle", flag.ContinueOnError)
 	fs.SetOutput(stdout)
 	outFile := fs.String("out", "", "write bundled main module to this file path")
@@ -254,6 +258,9 @@ func cmdBundle(args []string, stdout io.Writer) error {
 	start := time.Now()
 	cfg, err := bundleConfig(dir)
 	if err != nil {
+		return err
+	}
+	if err := bundler.RunBuildCommand(ctx, cfg); err != nil {
 		return err
 	}
 	res, err := bundler.Bundle(cfg, bundler.Options{Minify: *minify, SourceMap: *sourcemap})

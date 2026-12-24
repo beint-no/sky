@@ -99,7 +99,7 @@ func TestUnsupportedSettingsFail(t *testing.T) {
 	for _, src := range []string{
 		`queues = { producers = [{ queue = "q", binding = "Q" }] }`,
 		`env.staging = { name = "demo-staging" }`,
-		`build = { command = "npm run build" }`,
+		`build = { command = "npm run build", cwd = "web" }`,
 		`assets = { directory = "./public", run_worker_frist = true }`,
 		`routes = [{ pattern = "example.com/*", zone = "example.com" }]`,
 	} {

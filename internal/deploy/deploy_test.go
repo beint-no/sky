@@ -3,10 +3,12 @@ package deploy_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/beint-no/sky/internal/cfapi"
@@ -86,5 +88,52 @@ GREETING = "hello"
 	}
 	if len(calls) != 5 {
 		t.Fatalf("expected 5 API calls, got %d: %v", len(calls), calls)
+	}
+}
+
+func TestPreviewOnlyUploadsAVersion(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "sky.toml"), []byte(`name = "sky-demo"
+main = "worker.js"
+compatibility_date = "2026-12-16"
+domains = ["example.com"]
+triggers.crons = ["0 * * * *"]
+build.command = "echo 'export default { fetch: () => new Response(\"built\") }' > worker.js"
+d1_databases = [{ binding = "DB", database_name = "db", database_id = "d1", migrations_dir = "migrations" }]
+`), 0o600)
+	os.Mkdir(filepath.Join(dir, "migrations"), 0o700)
+	os.WriteFile(filepath.Join(dir, "migrations", "0001.sql"), []byte("CREATE TABLE t (id)"), 0o600)
+
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "POST /accounts/a1/workers/scripts/sky-demo/versions":
+			if !strings.Contains(string(body), `"workers/alias":"pr-7"`) || !strings.Contains(string(body), "built") {
+				t.Errorf("unexpected version upload: %s", body)
+			}
+			io.WriteString(w, `{"success":true,"result":{"id":"v1"}}`)
+		case "GET /accounts/a1/workers/subdomain":
+			io.WriteString(w, `{"success":true,"result":{"subdomain":"myacct"}}`)
+		default:
+			t.Errorf("a preview must not call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	opts := deploy.Options{Dir: dir, Preview: "pr-7", Client: &cfapi.Client{BaseURL: srv.URL, APIToken: "tok", AccountID: "a1"}}
+	res, err := deploy.Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || len(res.URLs) != 1 || res.URLs[0] != "https://pr-7-sky-demo.myacct.workers.dev" {
+		t.Fatalf("unexpected preview: %v %v", calls, res.URLs)
+	}
+	opts.Preview = "PR_7"
+	if _, err := deploy.Run(context.Background(), opts); err == nil {
+		t.Fatal("expected an invalid alias to fail")
 	}
 }

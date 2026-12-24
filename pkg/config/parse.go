@@ -117,6 +117,7 @@ type rawConfig struct {
 	KeepVars           *bool                   `json:"keep_vars"`
 	NoBundle           *bool                   `json:"no_bundle"`
 	Minify             *bool                   `json:"minify"`
+	Build              *rawBuild               `json:"build"`
 	Assets             *AssetsConfig           `json:"assets"`
 	Domains            []string                `json:"domains"`
 	Route              json.RawMessage         `json:"route"`
@@ -137,6 +138,11 @@ type rawConfig struct {
 	Observability      *ObservabilityConfig    `json:"observability"`
 	Placement          *PlacementConfig        `json:"placement"`
 	Limits             *LimitsConfig           `json:"limits"`
+}
+
+type rawBuild struct {
+	Command  string          `json:"command"`
+	WatchDir json.RawMessage `json:"watch_dir"` // Local development only.
 }
 
 type rawTriggers struct {
@@ -226,6 +232,9 @@ func convert(raw *rawConfig) (*WorkerConfig, error) {
 		Limits:             raw.Limits,
 	}
 
+	if raw.Build != nil {
+		cfg.BuildCommand = raw.Build.Command
+	}
 	if raw.DurableObjects != nil {
 		cfg.DurableObjects = raw.DurableObjects.Bindings
 	}

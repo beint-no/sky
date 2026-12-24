@@ -38,6 +38,7 @@ type WorkerConfig struct {
 	PreviewURLs        *bool    `json:"preview_urls,omitempty"`
 	KeepVars           *bool    `json:"keep_vars,omitempty"`
 	NoBundle           *bool    `json:"no_bundle,omitempty"`
+	BuildCommand       string   `json:"build_command,omitempty"` // Runs in Dir before bundling.
 	Minify             *bool    `json:"minify,omitempty"`
 
 	// Static assets configuration.
