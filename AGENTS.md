@@ -5,7 +5,8 @@ Deploys Cloudflare Workers. README.md is the user reference; keep it in sync wit
 - sky only deploys. [lyn](https://github.com/beint-no/lyn) builds the static sites, and
   [reai-site](https://github.com/beint-no/reai-site) holds what customer sites need. Both read
   Worker configuration through `pkg/config`, so its types and `Load` are a public API.
-- Latest stable Go patch only: set it in go.mod, run `go get -u ./...` and `go mod tidy`. Use
+- Current Go toolchain only (`go.mod` currently tracks `go 1.28rc1` until `1.28.0` ships): set it
+  in `go.mod`, run `go get -u ./...` and `go mod tidy`. Use
   `encoding/json/v2`, never `encoding/json`. It matches names case-sensitively, so tag every field,
   and `omitempty` does not drop false or 0, so use `omitzero` for scalars and pointers.
 - One way to do each thing. Do not add flags, aliases, formats or fallbacks.
