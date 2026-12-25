@@ -25,7 +25,7 @@ import (
 
 // Version is updated for releases and checked by the release workflow.
 var (
-	Version  = "1.4.0"
+	Version  = "1.4.1"
 	released = ""
 )
 

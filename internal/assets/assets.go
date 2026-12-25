@@ -302,7 +302,7 @@ func loadIgnoreMatcher(dir string) (*ignoreMatcher, bool, error) {
 			return nil, false, fmt.Errorf("invalid %s: must be valid UTF-8 without NUL bytes", ignorePath)
 		}
 		hasFile = true
-		for _, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		for line := range strings.SplitSeq(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
 			patterns = append(patterns, line)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
